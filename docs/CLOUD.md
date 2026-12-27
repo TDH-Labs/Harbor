@@ -652,8 +652,25 @@ tool's answer says which one produced it.
 
 ## Operations
 
-- **Backups:** the whole data directory (`control.db` + `tenants/`). Stop the
-  server or use SQLite's online backup for a consistent copy.
+- **Backups:** `harbor backup create <out> --data-dir <dir>`, then
+  `harbor backup verify <out>`. Restore with `harbor backup restore <out>
+  --data-dir <dir>` (refuses a non-empty target without `--force`). Includes
+  `control.db`, `tenants/` and `packs/` with a sha256 manifest.
+- **Governed packs:** `harbor pack install <pack-dir> --data-dir <dir>`,
+  `harbor pack grant --tenant <id> --pack <id> --version <x.y.z> [--room <room>]`.
+  Authenticated MCP sessions see only entitled pinned pack skills; contract
+  summary loads before full skill text. `gateway_call` / `execute_workflow`
+  require room capabilities `external_tool` / `execute_workflow`.
+- **Adapters:** `harbor serve --adapters-config adapters.json` (or
+  `HARBOR_ADAPTERS_CONFIG`). Config names endpoints/mappings and secret
+  *names* only; values come from environment/secret store. Example shape:
+  `{"connector":{"kind":"composio","apiKeySecret":"COMPOSIO_API_KEY"},
+  "executors":{"temporal":{"kind":"temporal","bridgeBaseUrl":"https://…",
+  "bearerSecret":"TEMPORAL_TOKEN"}}}`. Frappe/Windmill/n8n mappings are in
+  `src/adapter-config.ts`. See docs/EGRESS.md before charging tenants.
+- **Approvals:** `harbor governed-approval create … --input-json '{…}'`
+  prints a single-use approval id bound to tenant/principal/pack/contract/
+  tool/input hash. Approver must differ from requester.
 - **Upgrades:** stop (`SIGTERM` drains in-flight requests), replace, start. Open
   sessions are lost; clients re-initialize.
 - **Logs:** one JSON object per request on stdout
@@ -664,3 +681,5 @@ tool's answer says which one produced it.
 - **Dashboard:** `harbor dashboard --config <tenant config.toml>` serves one tenant's
   view on loopback (`--root` would load built-in defaults, not the tenant's rooms). It is not exposed by the server. If you bind it beyond
   loopback it refuses to start without `HARBOR_DASHBOARD_TOKEN` (≥ 16 chars).
+
+Backup trust: manifest hashes are self-attested unless HARBOR_BACKUP_HMAC_KEY is set at create and verify time. Restore trusts the backup source; adapter config and environment secrets are not backed up and must be restored separately.

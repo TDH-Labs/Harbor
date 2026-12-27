@@ -1,6 +1,6 @@
 # Harbor architecture — governed workflow packs
 
-Status: architecture capture and MVP contract, 2026-12-27.
+Status: live enforcement wiring in PR #5, 2026-12-27. Licensing: Apache-2.0 open core, paid packs/hosting (docs/LICENSING.md).
 Scope: Harbor itself. The existing skill library is **not** part of this change
 and must not be sold, exposed to tenants, or pushed until its provenance and
 license audit is complete.
@@ -93,13 +93,13 @@ Already present in this repository and retained:
 | Generated index/link checker | Room indexes exist; no contract index/checker | Add contract index generation and link validation |
 | Version pin/rollback | Absent for packs | Add control-plane pack pins with previous-version rollback |
 | Pack entitlements | Absent | Add tenant→pack entitlement, default deny |
-| Executor interface | Scheduler/approval only | Add vendor-neutral executor/approval interfaces |
-| Connector interface/gateway | MCP servers only | Add gateway policy: tenant mapping, allowlist, approval, idempotency, audit, redaction |
+| Executor interface | Scheduler/approval only | Vendor-neutral executor interface plus Temporal/Windmill/n8n/Frappe adapters; `execute_workflow` MCP tool |
+| Connector interface/gateway | MCP servers only | Gateway in live MCP path (`gateway_call`): entitlement/pin, allowlist, single-use approval, idempotency, checks, tenant mapping, audit, redaction; Composio/Frappe connectors |
 | Identity interface | API keys present | Keep API keys; OIDC/Keycloak later behind interface |
 | Storage interface/export | Files + SQLite | Document portable export; Postgres/object storage later |
 | Provenance/license gate | Guard scans secrets only | Add pack manifest provenance/license validation |
 | Model egress disclosure | Sensitivity labels only | Contract declares egress; gateway/audit records provider class |
-| Backup/restore | Operator responsibility in docs | Document; restore drill before paid pilot |
+| Backup/restore | Operator responsibility in docs | `harbor backup create|verify|restore|verify-audit`; manifest sha256; restore drill before paid pilot |
 | Commercial packaging | Hosted offering described | Governed packs per workflow; skill library excluded |
 
 ## Contract format (`CONTEXT.md`)
@@ -262,7 +262,8 @@ is intersected with entitled skills/tools, as System One already is.
 - Backups with a timed restore drill; audit retention and export.
 - Version deprecation, rollback and incident process.
 - Eval regression suite per shipped pack; support SLA and defect process.
-- License notices for Harbor and every bundled pack/adapter.
+- License notices for Harbor (Apache-2.0 core, NOTICE) and every bundled
+  pack/adapter; paid packs/hosting are separate (docs/LICENSING.md).
 
 SOC 2 is not MVP. It becomes a sales requirement for larger enterprise,
 healthcare-adjacent or regulated buyers and must be budgeted explicitly.
@@ -283,11 +284,16 @@ eating recurring margin, or tenant isolation that cannot be proven.
 
 ## Phased build
 
-1. **This MVP:** architecture capture, contract parser/validator/summary,
-   walk test, pack manifest/provenance gate, pack entitlements/version pins,
-   entitlement-filtered search, gateway policy interfaces and tests.
-2. **Pilot hardening:** CLI/admin surface for packs, contract index generation
-   in sync, backup/restore drill, eval harness, one vertical pack.
+1. **Live in PR #5:** contract parser/validator/summary, walk test, pack
+   install/manifest/provenance gate, tenant entitlements/version pins/room
+   scope, auth-to-entitlement MCP enforcement, contract summary before full
+   skill load, entitlement-filtered search/list/route, gateway/executor MCP
+   tools, single-use approvals, executed pre/post checks, hash-chained
+   tenant/control audit, backup/restore, Frappe/Composio/Temporal/Windmill/n8n
+   adapters behind vendor-neutral interfaces, Apache-2.0 open core.
+2. **Pilot hardening:** admin UI, contract index generation in sync, timed
+   restore drill on production-like data, eval harness, one vertical pack,
+   tenant-specific subprocessor disclosure.
 3. **Sold requirements only:** OIDC/SSO, rate-limit gateway, signed bundles,
    metering, relationship authorization, client-built skills.
 

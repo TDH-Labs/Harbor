@@ -104,5 +104,7 @@ const DENIAL_RE = /^skill '(.*)' is (?:public|internal|restricted|unlabeled); th
  */
 export function agentFacingReason(reason: string, room: string): string {
   const m = DENIAL_RE.exec(reason);
-  return m ? `skill '${m[1]}' not in room '${room}'` : reason;
+  if (m) return `skill '${m[1]}' not in room '${room}'`;
+  const pack = /^skill '([^']+)' (?:belongs to a pack|pack version\/room|is ambiguous)/.exec(reason);
+  return pack ? `skill '${pack[1]}' not in room '${room}'` : reason;
 }

@@ -255,7 +255,25 @@ export interface PackEntitlement {
   packId: string;
   version: string;
   previousVersion: string | null;
+  /** Room scope; empty means every room in the tenant. */
+  room: string;
   updatedAt: number;
+}
+export interface GovernedApproval {
+  id: string;
+  tenantId: string;
+  principal: string;
+  approver: string;
+  packId: string;
+  contractId: string;
+  contractVersion: string;
+  tool: string;
+  inputHash: string;
+  level: string;
+  room: string;
+  expiresAt: number;
+  usedAt: number | null;
+  createdAt: number;
 }
 export interface ControlAuditEvent {
   id: number;
@@ -264,6 +282,8 @@ export interface ControlAuditEvent {
   resource: string;
   detail: string;
   createdAt: number;
+  prevHash: string;
+  entryHash: string;
 }
 
 const SCHEMA = `
@@ -322,18 +342,47 @@ CREATE TABLE IF NOT EXISTS pack_entitlements (
   pack_id   TEXT NOT NULL,
   version   TEXT NOT NULL,
   previous_version TEXT,
+  room      TEXT NOT NULL DEFAULT '',
   updated_at REAL NOT NULL,
   PRIMARY KEY (tenant_id, pack_id)
 );
+CREATE TABLE IF NOT EXISTS governed_approvals (
+  id TEXT PRIMARY KEY,
+  tenant_id TEXT NOT NULL REFERENCES tenants(id),
+  principal TEXT NOT NULL,
+  approver TEXT NOT NULL,
+  pack_id TEXT NOT NULL,
+  contract_id TEXT NOT NULL,
+  contract_version TEXT NOT NULL,
+  tool TEXT NOT NULL,
+  input_hash TEXT NOT NULL,
+  level TEXT NOT NULL DEFAULT 'human',
+  room TEXT NOT NULL DEFAULT '',
+  expires_at REAL NOT NULL,
+  used_at REAL,
+  created_at REAL NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_governed_approvals_tenant ON governed_approvals(tenant_id, expires_at);
 CREATE TABLE IF NOT EXISTS control_audit (
   id INTEGER PRIMARY KEY AUTOINCREMENT,
   tenant_id TEXT NOT NULL,
   event TEXT NOT NULL,
   resource TEXT NOT NULL DEFAULT '',
   detail TEXT NOT NULL DEFAULT '',
-  created_at REAL NOT NULL
+  created_at REAL NOT NULL,
+  prev_hash TEXT NOT NULL DEFAULT '',
+  entry_hash TEXT NOT NULL DEFAULT ''
 );
 CREATE INDEX IF NOT EXISTS idx_control_audit_tenant ON control_audit(tenant_id, id);
+CREATE TABLE IF NOT EXISTS governed_idempotency (
+  key TEXT PRIMARY KEY,
+  input_hash TEXT NOT NULL,
+  status TEXT NOT NULL,
+  result_json TEXT,
+  created_at REAL NOT NULL,
+  updated_at REAL NOT NULL
+);
+CREATE TABLE IF NOT EXISTS control_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
 `;
 
 /** The UTC calendar day (YYYY-MM-DD) that quotas reset on. */
@@ -483,6 +532,18 @@ export class ControlPlane {
     add("max_sensitivity", "max_sensitivity TEXT");
     add("delegate", "delegate INTEGER NOT NULL DEFAULT 0");
     this.db.exec("CREATE INDEX IF NOT EXISTS idx_tokens_principal ON tokens(tenant_id, principal)");
+    const addColumn = (table: string, name: string, ddl: string): void => {
+      const cols = new Set((this.db.query(`PRAGMA table_info(${table})`).all() as Array<{ name: string }>).map((c) => c.name));
+      if (cols.has(name)) return;
+      try { this.db.exec(`ALTER TABLE ${table} ADD COLUMN ${ddl}`); }
+      catch (err) { if (!String((err as Error).message).includes("duplicate column")) throw err; }
+    };
+    addColumn("pack_entitlements", "room", "room TEXT NOT NULL DEFAULT ''");
+    addColumn("control_audit", "prev_hash", "prev_hash TEXT NOT NULL DEFAULT ''");
+    addColumn("control_audit", "entry_hash", "entry_hash TEXT NOT NULL DEFAULT ''");
+    addColumn("governed_approvals", "level", "level TEXT NOT NULL DEFAULT 'human'");
+    addColumn("governed_approvals", "room", "room TEXT NOT NULL DEFAULT ''");
+    this.backfillControlAuditChain();
   }
 
   get tenantsDir(): string {
@@ -1002,32 +1063,81 @@ export class ControlPlane {
     return run.immediate();
   }
 
-  // ── Governed packs: entitlements, version pins, control audit ─────────────
+  // ── Governed packs: entitlements, version pins, approvals, control audit ──
 
+  get packsDir(): string {
+    return join(this.dataDir, "packs");
+  }
+
+  private static controlHash(prev: string, tenantId: string, event: string, resource: string, detail: string, createdAt: number): string {
+    const parts = [prev, tenantId, event, resource, detail, String(createdAt)];
+    return createHash("sha256").update(parts.map((x)=>`${x.length}:${x}`).join("|")).digest("hex");
+  }
+
+  private backfillControlAuditChain(): void {
+    const marker = this.db.query("SELECT value FROM control_meta WHERE key = 'audit_chain_v1'").get() as any;
+    if (marker) return;
+    const run = this.db.transaction(() => {
+    const rows = this.db.query("SELECT * FROM control_audit ORDER BY tenant_id, id").all() as Array<any>;
+    const prevByTenant = new Map<string,string>();
+    for (const row of rows) {
+      const prev = prevByTenant.get(row.tenant_id) ?? "";
+      if (!row.entry_hash) {
+        const hash = ControlPlane.controlHash(prev, row.tenant_id, row.event, row.resource, row.detail, row.created_at);
+        this.db.query("UPDATE control_audit SET prev_hash = ?, entry_hash = ? WHERE id = ?").run(prev, hash, row.id);
+        prevByTenant.set(row.tenant_id, hash);
+      } else prevByTenant.set(row.tenant_id, row.entry_hash);
+    }
+    this.db.query("INSERT OR IGNORE INTO control_meta (key, value) VALUES ('audit_chain_v1', '1')").run();
+    });
+    run.immediate();
+  }
+
+  /** Append a hash-chained control audit event. Public for gateway/check wiring. */
+  recordControlAudit(tenantId: string, event: string, resource: string, detail: string): void {
+    this.requireTenant(tenantId);
+    const run = this.db.transaction(() => {
+      const last = this.db.query("SELECT entry_hash FROM control_audit WHERE tenant_id = ? ORDER BY id DESC LIMIT 1").get(tenantId) as {entry_hash:string}|null;
+      const prev = last?.entry_hash ?? "";
+      const createdAt = nowSec();
+      const hash = ControlPlane.controlHash(prev, tenantId, event, resource, detail, createdAt);
+      this.db.query("INSERT INTO control_audit (tenant_id, event, resource, detail, created_at, prev_hash, entry_hash) VALUES (?, ?, ?, ?, ?, ?, ?)")
+        .run(tenantId, event, resource, detail, createdAt, prev, hash);
+    });
+    run.immediate();
+  }
   private controlAudit(tenantId: string, event: string, resource: string, detail: string): void {
-    this.db
-      .query("INSERT INTO control_audit (tenant_id, event, resource, detail, created_at) VALUES (?, ?, ?, ?, ?)")
-      .run(tenantId, event, resource, detail, nowSec());
+    this.recordControlAudit(tenantId, event, resource, detail);
+  }
+
+  verifyControlAuditChain(tenantId: string): { ok: boolean; checked: number; badId?: number } {
+    this.requireTenant(tenantId);
+    const rows = this.db.query("SELECT * FROM control_audit WHERE tenant_id = ? ORDER BY id ASC").all(tenantId) as Array<any>;
+    let prev = "";
+    for (const row of rows) {
+      const expected = ControlPlane.controlHash(prev, row.tenant_id, row.event, row.resource, row.detail, row.created_at);
+      if (row.prev_hash !== prev || row.entry_hash !== expected) return { ok: false, checked: rows.length, badId: row.id };
+      prev = row.entry_hash;
+    }
+    return { ok: true, checked: rows.length };
   }
 
   /** Grant or re-pin a pack. Default deny: no row means no entitlement. */
-  grantPack(tenantId: string, packId: string, version: string): PackEntitlement {
+  grantPack(tenantId: string, packId: string, version: string, options: { room?: string } = {}): PackEntitlement {
     this.requireTenant(tenantId);
     if (!/^[a-z0-9][a-z0-9-]{1,63}$/.test(packId)) throw new TenantError("invalid_room", `invalid pack id: ${JSON.stringify(packId)}`);
-    if (!/^\d+\.\d+\.\d+(?:[-+][0-9A-Za-z.-]+)?$/.test(version)) {
-      throw new TenantError("invalid_room", `invalid pack version: ${JSON.stringify(version)}`);
-    }
+    if (!/^\d+\.\d+\.\d+(?:[-+][0-9A-Za-z.-]+)?$/.test(version)) throw new TenantError("invalid_room", `invalid pack version: ${JSON.stringify(version)}`);
+    const room = options.room ?? this.packEntitlement(tenantId, packId)?.room ?? "";
+    if (room && !isValidRoomName(room)) throw new TenantError("invalid_room", `invalid room name: ${JSON.stringify(room)}`);
     const existing = this.packEntitlement(tenantId, packId);
     const previous = existing && existing.version !== version ? existing.version : (existing?.previousVersion ?? null);
-    this.db
-      .query(
-        `INSERT INTO pack_entitlements (tenant_id, pack_id, version, previous_version, updated_at)
-         VALUES (?, ?, ?, ?, ?)
-         ON CONFLICT (tenant_id, pack_id)
-         DO UPDATE SET version = excluded.version, previous_version = excluded.previous_version, updated_at = excluded.updated_at`,
-      )
-      .run(tenantId, packId, version, previous, nowSec());
-    this.controlAudit(tenantId, "pack.grant", packId, `version=${version} previous=${previous ?? ""}`);
+    const grantTx = this.db.transaction(() => {
+    this.db.query(`INSERT INTO pack_entitlements (tenant_id, pack_id, version, previous_version, room, updated_at) VALUES (?, ?, ?, ?, ?, ?)
+         ON CONFLICT (tenant_id, pack_id) DO UPDATE SET version = excluded.version, previous_version = excluded.previous_version, room = excluded.room, updated_at = excluded.updated_at`)
+      .run(tenantId, packId, version, previous, room, nowSec());
+    this.controlAudit(tenantId, "pack.grant", packId, `version=${version} previous=${previous ?? ""} room=${room || "*"}`);
+    });
+    grantTx.immediate();
     return this.packEntitlement(tenantId, packId)!;
   }
 
@@ -1035,77 +1145,113 @@ export class ControlPlane {
     this.requireTenant(tenantId);
     const before = this.packEntitlement(tenantId, packId);
     if (!before) return false;
-    this.db.query("DELETE FROM pack_entitlements WHERE tenant_id = ? AND pack_id = ?").run(tenantId, packId);
-    this.controlAudit(tenantId, "pack.revoke", packId, `version=${before.version}`);
+    const tx = this.db.transaction(() => {
+      this.db.query("DELETE FROM pack_entitlements WHERE tenant_id = ? AND pack_id = ?").run(tenantId, packId);
+      this.controlAudit(tenantId, "pack.revoke", packId, `version=${before.version}`);
+    }); tx.immediate();
     return true;
   }
 
   packEntitlement(tenantId: string, packId: string): PackEntitlement | null {
-    const row = this.db
-      .query("SELECT * FROM pack_entitlements WHERE tenant_id = ? AND pack_id = ?")
-      .get(tenantId, packId) as
-      | { tenant_id: string; pack_id: string; version: string; previous_version: string | null; updated_at: number }
-      | null;
-    return row
-      ? { tenantId: row.tenant_id, packId: row.pack_id, version: row.version, previousVersion: row.previous_version, updatedAt: row.updated_at }
-      : null;
+    const row = this.db.query("SELECT * FROM pack_entitlements WHERE tenant_id = ? AND pack_id = ?").get(tenantId, packId) as any;
+    return row ? { tenantId: row.tenant_id, packId: row.pack_id, version: row.version, previousVersion: row.previous_version, room: row.room ?? "", updatedAt: row.updated_at } : null;
   }
 
   listPackEntitlements(tenantId: string): PackEntitlement[] {
     this.requireTenant(tenantId);
-    return (
-      this.db.query("SELECT * FROM pack_entitlements WHERE tenant_id = ? ORDER BY pack_id").all(tenantId) as Array<{
-        tenant_id: string;
-        pack_id: string;
-        version: string;
-        previous_version: string | null;
-        updated_at: number;
-      }>
-    ).map((row) => ({
-      tenantId: row.tenant_id,
-      packId: row.pack_id,
-      version: row.version,
-      previousVersion: row.previous_version,
-      updatedAt: row.updated_at,
-    }));
+    return (this.db.query("SELECT * FROM pack_entitlements WHERE tenant_id = ? ORDER BY pack_id").all(tenantId) as Array<any>)
+      .map((row) => ({ tenantId: row.tenant_id, packId: row.pack_id, version: row.version, previousVersion: row.previous_version, room: row.room ?? "", updatedAt: row.updated_at }));
   }
 
   entitledPackIds(tenantId: string): Set<string> {
     return new Set(this.listPackEntitlements(tenantId).map((e) => e.packId));
   }
 
-  /** Roll back to the previous pin. Returns null when there is nowhere to roll back to. */
   rollbackPack(tenantId: string, packId: string): PackEntitlement | null {
     const current = this.packEntitlement(tenantId, packId);
     if (!current?.previousVersion) return null;
-    const rolled = this.grantPack(tenantId, packId, current.previousVersion);
+    const rolled = this.grantPack(tenantId, packId, current.previousVersion, { room: current.room });
     this.controlAudit(tenantId, "pack.rollback", packId, `from=${current.version} to=${rolled.version}`);
     return rolled;
+  }
+
+  /** Create a single-use approval. Approver must differ from requester. */
+  createGovernedApproval(args: Omit<GovernedApproval, "id"|"expiresAt"|"usedAt"|"createdAt"|"level"|"room"> & { ttlSeconds?: number; level?: string; room?: string }): GovernedApproval {
+    this.requireTenant(args.tenantId);
+    const principalOk = PRINCIPAL_RE.test(args.principal) || /^token:[A-Za-z0-9_-]+$/.test(args.principal);
+    if (!principalOk || !PRINCIPAL_RE.test(args.approver)) throw new TenantError("invalid_principal", "principal and approver must be valid principals");
+    const approverRow = this.getPrincipalRow(args.tenantId, args.approver);
+    if (!approverRow || approverRow.status !== "active") throw new TenantError("no_such_principal", `approver '${args.approver}' is not an active principal in tenant '${args.tenantId}'`);
+    if (!this.packEntitlement(args.tenantId, args.packId)) throw new TenantError("invalid_room", `tenant is not entitled to pack '${args.packId}'`);
+    const level = args.level ?? "human";
+    if (!["human","reviewer","owner"].includes(level)) throw new TenantError("invalid_room", `invalid approval level: ${level}`);
+    if (args.principal === args.approver) throw new TenantError("invalid_principal", "approver must differ from requester");
+    const ttl = args.ttlSeconds ?? 3600;
+    if (!Number.isInteger(ttl) || ttl < 1 || ttl > 86400) throw new TenantError("invalid_ttl", "approval ttlSeconds must be 1..86400");
+    const id = `apr_${randomBytes(12).toString("hex")}`;
+    const now = nowSec();
+    const tx = this.db.transaction(() => {
+      this.db.query(`INSERT INTO governed_approvals (id, tenant_id, principal, approver, pack_id, contract_id, contract_version, tool, input_hash, level, room, expires_at, used_at, created_at)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?)`)
+        .run(id, args.tenantId, args.principal, args.approver, args.packId, args.contractId, args.contractVersion, args.tool, args.inputHash, level, args.room ?? "", now + ttl, now);
+      this.controlAudit(args.tenantId, "approval.create", `${args.packId}/${args.contractId}`, `tool=${args.tool} approver=${args.approver} principal=${args.principal} level=${level}`);
+    }); tx.immediate();
+    return this.governedApproval(id)!;
+  }
+
+  governedApproval(id: string): GovernedApproval | null {
+    const row = this.db.query("SELECT * FROM governed_approvals WHERE id = ?").get(id) as any;
+    return row ? { id: row.id, tenantId: row.tenant_id, principal: row.principal, approver: row.approver, packId: row.pack_id, contractId: row.contract_id, contractVersion: row.contract_version, tool: row.tool, inputHash: row.input_hash, level: row.level ?? "human", room: row.room ?? "", expiresAt: row.expires_at, usedAt: row.used_at, createdAt: row.created_at } : null;
+  }
+
+  /** Atomically consume an approval only on exact tenant/principal/pack/contract/tool/input match. */
+  consumeGovernedApproval(id: string, expected: { tenantId: string; principal: string; approver?: string; packId: string; contractId: string; contractVersion: string; tool: string; inputHash: string; level?: string; room?: string }): GovernedApproval | null {
+    const now = nowSec();
+    const run = this.db.transaction((): GovernedApproval | null => {
+      const row = this.db.query("SELECT * FROM governed_approvals WHERE id = ?").get(id) as any;
+      if (!row || row.used_at !== null || row.expires_at <= now) return null;
+      if (row.tenant_id !== expected.tenantId || row.principal !== expected.principal || row.pack_id !== expected.packId ||
+          row.contract_id !== expected.contractId || row.contract_version !== expected.contractVersion || row.tool !== expected.tool ||
+          row.input_hash !== expected.inputHash || row.approver === expected.principal || (expected.approver && row.approver !== expected.approver) ||
+          (expected.room && row.room && row.room !== expected.room) ||
+          (expected.level && ({human:0,reviewer:1,owner:2} as any)[row.level ?? "human"] < ({human:0,reviewer:1,owner:2} as any)[expected.level])) return null;
+      const changed = this.db.query("UPDATE governed_approvals SET used_at = ? WHERE id = ? AND used_at IS NULL").run(now, id).changes;
+      return changed === 1 ? this.governedApproval(id) : null;
+    });
+    const approval = run.immediate();
+    this.controlAudit(expected.tenantId, approval ? "approval.consume" : "approval.deny", `${expected.packId}/${expected.contractId}`, `tool=${expected.tool} principal=${expected.principal}`);
+    return approval;
   }
 
   controlAuditEvents(tenantId: string, limit = 100): ControlAuditEvent[] {
     this.requireTenant(tenantId);
     const n = Math.min(1000, Math.max(1, Math.trunc(limit)));
-    return (
-      this.db.query("SELECT * FROM control_audit WHERE tenant_id = ? ORDER BY id DESC LIMIT ?").all(tenantId, n) as Array<{
-        id: number;
-        tenant_id: string;
-        event: string;
-        resource: string;
-        detail: string;
-        created_at: number;
-      }>
-    ).map((row) => ({
-      id: row.id,
-      tenantId: row.tenant_id,
-      event: row.event,
-      resource: row.resource,
-      detail: row.detail,
-      createdAt: row.created_at,
-    }));
+    return (this.db.query("SELECT * FROM control_audit WHERE tenant_id = ? ORDER BY id DESC LIMIT ?").all(tenantId, n) as Array<any>)
+      .map((row) => ({ id: row.id, tenantId: row.tenant_id, event: row.event, resource: row.resource, detail: row.detail, createdAt: row.created_at, prevHash: row.prev_hash ?? "", entryHash: row.entry_hash ?? "" }));
   }
 
-  /** Portable tenant export: registry, entitlements/pins and control audit. No secrets. */
+  governedIdempotencyStore() {
+    return {
+      reserve: (key: string, inputHash: string) => {
+        const now = nowSec();
+        try {
+          this.db.query("INSERT INTO governed_idempotency (key, input_hash, status, created_at, updated_at) VALUES (?, ?, 'in_progress', ?, ?)").run(key, inputHash, now, now);
+          return { state: "new" as const };
+        } catch {
+          const row = this.db.query("SELECT * FROM governed_idempotency WHERE key = ?").get(key) as any;
+          if (!row) return { state: "existing" as const };
+          if (row.input_hash !== inputHash) return { state: "conflict" as const };
+          if (row.status === "complete" && row.result_json) return { state: "existing" as const, result: JSON.parse(row.result_json) };
+          return { state: "existing" as const };
+        }
+      },
+      complete: (key: string, result: unknown) => {
+        this.db.query("UPDATE governed_idempotency SET status='complete', result_json=?, updated_at=? WHERE key=?").run(JSON.stringify(result), nowSec(), key);
+      },
+      release: (key: string) => { this.db.query("DELETE FROM governed_idempotency WHERE key=? AND status='in_progress'").run(key); },
+    };
+  }
+
   exportTenant(tenantId: string): Record<string, unknown> {
     const tenant = this.requireTenant(tenantId);
     return {
@@ -1114,6 +1260,7 @@ export class ControlPlane {
       packs: this.listPackEntitlements(tenantId),
       tokens: this.listTokens(tenantId).map((t) => ({ ...t })),
       controlAudit: this.controlAuditEvents(tenantId, 1000),
+      controlAuditChain: { ...this.verifyControlAuditChain(tenantId), headHash: this.controlAuditEvents(tenantId, 1)[0]?.entryHash ?? "", totalEvents: (this.db.query("SELECT COUNT(*) AS n FROM control_audit WHERE tenant_id=?").get(tenantId) as any).n },
     };
   }
 

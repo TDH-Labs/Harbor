@@ -6,7 +6,7 @@
  * provenance fails commercial validation, and search filters by entitlement
  * BEFORE ranking so unentitled names/descriptions cannot leak.
  */
-import { existsSync, readFileSync, readdirSync, realpathSync } from "node:fs";
+import { existsSync, lstatSync, readFileSync, readdirSync, realpathSync } from "node:fs";
 import { join } from "node:path";
 
 import { contractSummary, readContract, type SkillContract } from "./contracts.ts";
@@ -117,6 +117,16 @@ export function validatePack(packDir: string, options: { commercial?: boolean } 
 } {
   const { manifest, issues } = readPackManifest(packDir, options);
   const contracts: SkillContract[] = [];
+  const rejectSymlinks = (dir: string): void => {
+    let st; try { st = lstatSync(dir); } catch { return; }
+    if (st.isSymbolicLink()) { issues.push({ field: "pack", message: `symlink not allowed in pack: ${dir}` }); return; }
+    if (!st.isDirectory()) return;
+    for (const name of readdirSync(dir)) rejectSymlinks(join(dir, name));
+  };
+  rejectSymlinks(packDir);
+  if (options.commercial && !existsSync(join(packDir, "LICENSE")) && !existsSync(join(packDir, "NOTICE"))) {
+    issues.push({ field: "license", message: "commercial packs must ship LICENSE or NOTICE text in-pack" });
+  }
   if (!manifest) return { manifest, contracts, issues };
   for (const skill of manifest.skills) {
     const parsed = readContract(join(packDir, skill.path), options);

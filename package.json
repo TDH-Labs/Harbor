@@ -1,9 +1,9 @@
 {
   "name": "harbor-tugboat",
   "version": "1.2.0",
-  "description": "Agent control plane — scheduler, compaction, isolation, session tracking.",
+  "description": "Agent control plane \u2014 scheduler, compaction, isolation, session tracking.",
   "type": "module",
-  "license": "MIT",
+  "license": "Apache-2.0",
   "keywords": [
     "agent",
     "ai",
@@ -28,7 +28,10 @@
     "tsconfig.json",
     "README.md",
     "LICENSE",
-    "docs/ARCHITECTURE.md"
+    "NOTICE",
+    "docs/ARCHITECTURE.md",
+    "docs/LICENSING.md",
+    "docs/EGRESS.md"
   ],
   "exports": {
     ".": "./src/index.ts",
@@ -68,7 +71,11 @@
     "./integrations/delegate-client": "./integrations/delegate-client.ts",
     "./contracts": "./src/contracts.ts",
     "./packs": "./src/packs.ts",
-    "./adapters": "./src/adapters.ts"
+    "./adapters": "./src/adapters.ts",
+    "./enforcement": "./src/enforcement.ts",
+    "./vendor-adapters": "./src/vendor-adapters.ts",
+    "./adapter-config": "./src/adapter-config.ts",
+    "./backup": "./src/backup.ts"
   },
   "scripts": {
     "test": "bun test",

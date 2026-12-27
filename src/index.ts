@@ -43,6 +43,7 @@ export {
   Capability,
   auditLog,
   auditRead,
+  auditVerify,
   auditDenialsToday,
   checkSkillAccess,
   checkMcpAccess,
@@ -248,8 +249,18 @@ export type {
 } from "./contracts.ts";
 export { readPackManifest, searchEntitledContracts, validatePack, validatePackManifest } from "./packs.ts";
 export type { EntitledPack, PackIssue, PackManifest, PackSkillRef } from "./packs.ts";
-export { HarborGateway, redactSecrets } from "./adapters.ts";
+export { HarborGateway, defaultCheck, redactSecrets } from "./adapters.ts";
+export { PackRegistry, contractSummaryText, entitledPackSkills, governedVisible, inputHash, resolveGovernedSkill } from "./enforcement.ts";
+export type { GovernedContext, GovernedResolution, PackRegistryIssue, RegisteredPackSkill } from "./enforcement.ts";
+export { ComposioConnector, FrappeConnector, N8nExecutor, TemporalExecutor, WindmillExecutor, envSecretProvider } from "./vendor-adapters.ts";
+export type { ComposioOptions, FrappeOptions, FrappeSiteConfig, HttpAdapterOptions, N8nOptions, SecretProvider, TemporalOptions, WindmillOptions } from "./vendor-adapters.ts";
+export { loadAdapterConfig } from "./adapter-config.ts";
+export type { AdapterConfigResult } from "./adapter-config.ts";
+export { createBackup, restoreBackup, verifyBackup } from "./backup.ts";
+export type { BackupManifest } from "./backup.ts";
 export type {
+  CheckContext,
+  CheckRunner,
   ConnectorAdapter,
   ConnectorCall,
   ExecutionRequest,
@@ -271,6 +282,7 @@ export type {
   AuthResult,
   ChargeResult,
   ControlAuditEvent,
+  GovernedApproval,
   CreateTokenOptions,
   PackEntitlement,
   PrincipalRecord,

@@ -25,7 +25,7 @@ ENV NODE_ENV=production \
     HARBOR_PORT=8787
 WORKDIR /app
 COPY --from=deps /app/node_modules ./node_modules
-COPY package.json tsconfig.json ./
+COPY package.json tsconfig.json LICENSE NOTICE ./
 COPY src ./src
 COPY integrations ./integrations
 # Tests and test scaffolding are excluded by .dockerignore.

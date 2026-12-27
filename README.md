@@ -160,7 +160,7 @@ Harbor ships the client and the trust boundary around it.
 | Server | `serve`, `tenant` (`create`, `add-room`, `list`, `suspend`, `resume`), `token` (`create`, `list`, `revoke`; `--principal`, daily quotas, `--max-sensitivity`, `--delegate`), `principal` (`list`, `suspend`, `resume`, `revoke`, `grant`, `ungrant`, `grants`), `service print` |
 | Labels | `label` (`set`, `clear`, `list`) — sensitivity tiers for rooms and skills; a token with `--max-sensitivity` is never handed a skill above it, or an unlabeled one |
 | Sharing | `proposal` (`list`, `show`, `approve`) — install a skill from a shared folder only if it is exactly what you reviewed; `guard <folder>` — scan for credentials and never-sync files before a folder is shared (never prints the secret) |
-| Governed packs | `contract` (`check`, `walk`, `index`) — validate ICM `CONTEXT.md` contracts; `pack` (`validate`, `grant`, `list`, `rollback`, `revoke`) — provenance-gated workflow packs with tenant entitlements and version pins. See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) |
+| Governed packs | `contract` (`check`, `walk`, `index`) — validate ICM `CONTEXT.md` contracts; `pack` (`validate`, `install`, `grant`, `list`, `rollback`, `revoke`), `governed-approval create`, `backup` (`create`, `verify`, `restore`, `verify-audit`) — provenance-gated workflow packs with tenant entitlements and version pins. See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) |
 
 `harbor dashboard` serves on loopback by default. Binding it elsewhere requires
 `HARBOR_DASHBOARD_TOKEN` (at least 16 characters); the token is read from the
@@ -183,6 +183,8 @@ appears in shipped source or docs.
 ## Documentation
 
 - [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) — governed workflow packs, vendor-neutral adapters, tenant model, commercial/IP gates
+- [docs/LICENSING.md](docs/LICENSING.md) — Apache-2.0 open core; paid packs/hosting boundary
+- [docs/EGRESS.md](docs/EGRESS.md) — model/connector egress and subprocessor disclosure
 - [docs/CLOUD.md](docs/CLOUD.md) — running Harbor Server (self-hosted or hosted)
 - [docs/PLAN_cloud-ready.md](docs/PLAN_cloud-ready.md) — audit, decisions, plan
 - [docs/SPEC_hardening.md](docs/SPEC_hardening.md) — secrets, approval gate, pool isolation
@@ -192,5 +194,11 @@ appears in shipped source or docs.
 
 ## 📄 License & Attribution
 
-Copyright © 2026 TDH Labs / Vibherpunk. All rights reserved.  
-Harbor core hypervisor and routing algorithms are engineered for sovereign, high-velocity autonomous agent infrastructure.
+Copyright © 2026 TDH Labs / Vibherpunk.
+
+Harbor core is licensed under the Apache License, Version 2.0. See
+[LICENSE](LICENSE) and [NOTICE](NOTICE).
+
+Paid workflow packs, hosted Harbor services, support, and client-specific
+material are licensed separately and are not granted by the Apache-2.0 core
+license. See [docs/LICENSING.md](docs/LICENSING.md).

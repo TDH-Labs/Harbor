@@ -35,6 +35,7 @@ export interface ContractCheck {
   name: string;
   type: CheckType;
   gate: "stop-on-fail" | "warn";
+  phase: "pre" | "post";
 }
 export interface SkillContract {
   id: string;
@@ -201,7 +202,10 @@ export function validateContract(raw: Record<string, unknown>, options: { commer
     ...(asString(r.sensitivity) ? { sensitivity: asString(r.sensitivity) } : {}),
   }));
   if (raw.inputs !== undefined && !Array.isArray(raw.inputs)) issue("inputs", "inputs must be a list");
-  for (const input of inputs) if (!input.name) issue("inputs", "every input needs a name");
+  for (const input of inputs) {
+    if (!input.name) issue("inputs", "every input needs a name");
+    if (input.sensitivity && !["public","internal","restricted"].includes(input.sensitivity)) issue("inputs", `invalid sensitivity for ${input.name}`);
+  }
 
   const outputs: ContractOutput[] = asRecords(raw.outputs).map((r) => ({
     name: asString(r.name),
@@ -217,12 +221,14 @@ export function validateContract(raw: Record<string, unknown>, options: { commer
     name: asString(r.name),
     type: (CHECK_TYPES as readonly string[]).includes(asString(r.type)) ? (asString(r.type) as CheckType) : "script",
     gate: asString(r.gate) === "warn" ? "warn" : "stop-on-fail",
+    phase: asString(r.phase) === "pre" || asString(r.phase) === "post" ? (asString(r.phase) as "pre"|"post") : (/citation|source|output|result/i.test(asString(r.name)) ? "post" : "pre"),
   }));
   if (checks.length === 0 || checks.some((c) => !c.name)) issue("checks", "at least one named check is required");
   for (const r of asRecords(raw.checks)) {
     if (asString(r.type) && !(CHECK_TYPES as readonly string[]).includes(asString(r.type))) {
       issue("checks", `unknown check type: ${asString(r.type)}`);
     }
+    if (asString(r.phase) && !["pre", "post"].includes(asString(r.phase))) issue("checks", `unknown check phase: ${asString(r.phase)}`);
   }
 
   const perms = (raw.permissions && typeof raw.permissions === "object" ? raw.permissions : {}) as Record<string, unknown>;
@@ -271,6 +277,10 @@ export function validateContract(raw: Record<string, unknown>, options: { commer
     if (!provenance.source) issue("provenance.source", "commercial packs require provenance source");
   }
 
+  const tools = asStrings(raw.tools);
+  if (tools.some((t) => t.includes("*"))) issue("tools", "wildcard tools are not allowed");
+  const egress = asStrings(raw.egress);
+  if (egress.some((e) => !/^[a-z0-9][a-z0-9._:-]*$/.test(e))) issue("egress", "egress entries must be vendor/host classes");
   const serialized = JSON.stringify(raw);
   if (SECRET_RE.test(serialized)) issue("contract", "contract appears to contain a secret; secrets belong in the gateway only");
 
@@ -330,7 +340,7 @@ export function contractSummary(contract: SkillContract): Record<string, unknown
     triggers: contract.triggers,
     inputs: contract.inputs.map((i) => ({ name: i.name, type: i.type, required: i.required })),
     outputs: contract.outputs.map((o) => o.name),
-    checks: contract.checks.map((c) => c.name),
+    checks: contract.checks.map((c) => `${c.phase}:${c.type}:${c.name}`),
     tools: contract.tools,
     blastRadius: contract.permissions.blastRadius,
     approval: contract.permissions.approval,

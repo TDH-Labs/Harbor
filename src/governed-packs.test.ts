@@ -29,8 +29,8 @@ outputs:
     destination: tenant-system
 process: [extract, verify against source, request approval, write record]
 checks:
-  - name: source citations present
-    type: script
+  - name: citations
+    type: deterministic
     gate: stop-on-fail
 tools: [document.extract, records.write]
 permissions:
@@ -39,8 +39,7 @@ permissions:
 never: [send external email, invent missing terms]
 token_budget: 6000
 executor: agent
-connector: gateway
-egress: [model-provider, connector-provider]
+egress: [fake, composio, temporal]
 status_file: REPORT.md
 provenance:
   owner: Harbor
@@ -102,6 +101,7 @@ describe("packs and entitlements", () => {
     mkdirSync(join(root, "skills", "lease-abstraction"), { recursive: true });
     writeFileSync(join(root, "skills", "lease-abstraction", "CONTEXT.md"), CONTRACT);
     writeFileSync(join(root, "skills", "lease-abstraction", "SKILL.md"), "# Lease abstraction\n");
+    writeFileSync(join(root, "LICENSE"), "MIT\n");
     writeFileSync(
       join(root, "pack.json"),
       JSON.stringify({
@@ -170,7 +170,7 @@ describe("gateway", () => {
         async call(call) {
           calls++;
           expect(call.connectorIdentity).toBe("acme");
-          return { ok: true, output: { token: "sk-1234567890abcdefghij", value: 42 } };
+          return { ok: true, output: { token: "sk-1234567890abcdefghij", value: 42, citations: ["lease.pdf page 1"] } };
         },
       },
       audit: (e) => audits.push(`${e.decision}:${e.reason}`),
@@ -184,7 +184,7 @@ describe("gateway", () => {
       (await gateway.callTool({ identity, contract, packId: "cre-operations", tool: "email.send", input: {}, idempotencyKey: "k1" })).ok,
     ).toBe(false);
     expect(
-      (await gateway.callTool({ identity, contract, packId: "cre-operations", tool: "records.write", input: {}, idempotencyKey: "k1" })).ok,
+      (await gateway.callTool({ identity, contract, packId: "cre-operations", tool: "records.write", input: { lease_pdf: "lease.pdf" }, idempotencyKey: "k1" })).ok,
     ).toBe(false); // approval required
     const approved = { approvedBy: "owner@example.com", approvedAt: new Date().toISOString() };
     const first = await gateway.callTool({
@@ -192,18 +192,18 @@ describe("gateway", () => {
       contract,
       packId: "cre-operations",
       tool: "records.write",
-      input: {},
+      input: { lease_pdf: "lease.pdf" },
       idempotencyKey: "k1",
-      approval: approved,
+      approval: { ...approved, approvalId: "apr_test" },
     });
     const replay = await gateway.callTool({
       identity,
       contract,
       packId: "cre-operations",
       tool: "records.write",
-      input: {},
+      input: { lease_pdf: "lease.pdf" },
       idempotencyKey: "k1",
-      approval: approved,
+      approval: { ...approved, approvalId: "apr_test" },
     });
     expect(first.ok).toBe(true);
     expect(replay).toEqual(first);
