@@ -340,6 +340,14 @@ export function createMcpServer(options: McpServerOptions = {}): McpServer {
   const deactivateSkillGated = gate("deactivate_skill", deactivateSkillImpl);
 
   async function dispatchTool(name: string, args: Record<string, unknown>): Promise<ToolResult> {
+    // Operator-host tools are Core-only. A strict (Harbor Server) session must
+    // never search or rebuild the operator's Antigravity history.
+    if (name.startsWith("agy_") && (currentGateContext().session.strictRoom || !currentGateContext().session.has(Capability.ADMIN))) {
+      const { env, session } = currentGateContext();
+      const reason = "operator-host tools require Core admin capability and are not available on Harbor Server";
+      audit.deny(session.sessionId, name, "", reason, { room: session.room, agentId: session.agentId, env });
+      return errorResult(`access denied: ${reason}.`);
+    }
     switch (name) {
       case "search_skills": {
         const query = typeof args.query === "string" ? args.query.trim() : "";
@@ -457,8 +465,18 @@ export function createMcpServer(options: McpServerOptions = {}): McpServer {
       case "ping":
         return isNotification ? null : ok(id, {});
 
-      case "tools/list":
-        return isNotification ? null : ok(id, { tools: TOOL_DEFINITIONS });
+      case "tools/list": {
+        if (isNotification) return null;
+        let tools: readonly unknown[] = TOOL_DEFINITIONS;
+        try {
+          const ctx = resolveContext(request);
+          if (ctx.session.strictRoom) tools = TOOL_DEFINITIONS.filter((t) => !t.name.startsWith("agy_"));
+        } catch {
+          // Context resolution failure must not widen the catalog.
+          tools = TOOL_DEFINITIONS.filter((t) => !t.name.startsWith("agy_"));
+        }
+        return ok(id, { tools });
+      }
 
       case "tools/call": {
         const params = request.params ?? {};
@@ -528,7 +546,8 @@ async function searchSkillsImpl(
     return errorResult(`access denied: ${reason}.`);
   }
   const room = roomOverride ?? session.room;
-  const results = searchSkills(env, query, room, limit, (sk) => session.sensitivityAllowed(env, sk.name, room));
+  const visible = new Set(session.filterVisible(env, listSkills(env, room), room).map((s) => s.name));
+  const results = searchSkills(env, query, room, limit, (sk) => visible.has(sk.name));
   if (results.length === 0) {
     return text(`No skills matched query '${query}' in room '${room}'.`);
   }

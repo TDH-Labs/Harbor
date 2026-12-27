@@ -218,6 +218,50 @@ export type {
   RouteSkillsOptions,
 } from "./skills.ts";
 
+// ── Governed packs: contracts, provenance, adapters, gateway ────────────────
+export {
+  APPROVALS,
+  BLAST_RADII,
+  CHECK_TYPES,
+  buildContractIndex,
+  checkContractLinks,
+  contractSummary,
+  estimateContractTokens,
+  parseContract,
+  parseFrontmatter,
+  readContract,
+  validateContract,
+  walkTest,
+} from "./contracts.ts";
+export type {
+  Approval,
+  BlastRadius,
+  CheckType,
+  ContractCheck,
+  ContractIndexEntry,
+  ContractInput,
+  ContractIssue,
+  ContractOutput,
+  ContractParseResult,
+  SkillContract,
+  WalkTestResult,
+} from "./contracts.ts";
+export { readPackManifest, searchEntitledContracts, validatePack, validatePackManifest } from "./packs.ts";
+export type { EntitledPack, PackIssue, PackManifest, PackSkillRef } from "./packs.ts";
+export { HarborGateway, redactSecrets } from "./adapters.ts";
+export type {
+  ConnectorAdapter,
+  ConnectorCall,
+  ExecutionRequest,
+  ExecutionResult,
+  ExecutorAdapter,
+  GatewayAuditEvent,
+  GatewayOptions,
+  IdentityAdapter,
+  StorageAdapter,
+  VerifiedIdentity,
+} from "./adapters.ts";
+
 // ── Multi-tenant control plane + service definitions (Harbor Server) ─────────
 // The HTTP server itself (`harbor-tugboat/http-server`) is a subpath export, like
 // the MCP server: it imports this barrel, so it cannot also be re-exported from it.
@@ -226,7 +270,9 @@ export type {
   AuthFailure,
   AuthResult,
   ChargeResult,
+  ControlAuditEvent,
   CreateTokenOptions,
+  PackEntitlement,
   PrincipalRecord,
   PrincipalStatus,
   UsageLimits,

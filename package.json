@@ -27,7 +27,8 @@
     "!integrations/**/*.test.ts",
     "tsconfig.json",
     "README.md",
-    "LICENSE"
+    "LICENSE",
+    "docs/ARCHITECTURE.md"
   ],
   "exports": {
     ".": "./src/index.ts",
@@ -64,7 +65,10 @@
     "./cli": "./src/cli.ts",
     "./integrations/pi": "./integrations/pi.ts",
     "./integrations/mcp-server": "./integrations/mcp-server.ts",
-    "./integrations/delegate-client": "./integrations/delegate-client.ts"
+    "./integrations/delegate-client": "./integrations/delegate-client.ts",
+    "./contracts": "./src/contracts.ts",
+    "./packs": "./src/packs.ts",
+    "./adapters": "./src/adapters.ts"
   },
   "scripts": {
     "test": "bun test",

@@ -217,10 +217,20 @@ export class AgentSession {
     return withinCeiling(effectiveSensitivity(env.config, room, skillName), this.maxSensitivity);
   }
 
-  /** Drop the skills this session's ceiling forbids (all of them pass without a ceiling). */
+  /**
+   * Drop skills this session may not see. On a strict (server) session,
+   * visibility is the target room's explicit allowlist intersected with the
+   * sensitivity ceiling — assigned/default-room enumeration must never name a
+   * skill the session cannot read. Core keeps its single-operator behavior.
+   */
   filterVisible<T extends { name: string }>(env: Environment, skills: T[], room: string = this.room): T[] {
-    if (this.maxSensitivity === null) return skills;
-    return skills.filter((s) => this.sensitivityAllowed(env, s.name, room));
+    return skills.filter((s) => {
+      if (this.strictRoom && !this.has(Capability.ADMIN)) {
+        const allowed = env.config.roomSkillSet(room);
+        if (!allowed.has(s.name)) return false;
+      }
+      return this.sensitivityAllowed(env, s.name, room);
+    });
   }
 
   roomMcpAllowed(env: Environment, mcpServer: string): boolean {

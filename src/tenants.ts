@@ -250,6 +250,22 @@ export type ChargeResult =
   | { ok: true; usedTokens: number; usedReads: number }
   | { ok: false; reason: string; usedTokens: number; usedReads: number };
 
+export interface PackEntitlement {
+  tenantId: string;
+  packId: string;
+  version: string;
+  previousVersion: string | null;
+  updatedAt: number;
+}
+export interface ControlAuditEvent {
+  id: number;
+  tenantId: string;
+  event: string;
+  resource: string;
+  detail: string;
+  createdAt: number;
+}
+
 const SCHEMA = `
 CREATE TABLE IF NOT EXISTS tenants (
   id         TEXT PRIMARY KEY,
@@ -301,6 +317,23 @@ CREATE TABLE IF NOT EXISTS usage (
   reads     INTEGER NOT NULL DEFAULT 0,
   PRIMARY KEY (tenant_id, subject, day)
 );
+CREATE TABLE IF NOT EXISTS pack_entitlements (
+  tenant_id TEXT NOT NULL REFERENCES tenants(id),
+  pack_id   TEXT NOT NULL,
+  version   TEXT NOT NULL,
+  previous_version TEXT,
+  updated_at REAL NOT NULL,
+  PRIMARY KEY (tenant_id, pack_id)
+);
+CREATE TABLE IF NOT EXISTS control_audit (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  tenant_id TEXT NOT NULL,
+  event TEXT NOT NULL,
+  resource TEXT NOT NULL DEFAULT '',
+  detail TEXT NOT NULL DEFAULT '',
+  created_at REAL NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_control_audit_tenant ON control_audit(tenant_id, id);
 `;
 
 /** The UTC calendar day (YYYY-MM-DD) that quotas reset on. */
@@ -969,6 +1002,121 @@ export class ControlPlane {
     return run.immediate();
   }
 
+  // ── Governed packs: entitlements, version pins, control audit ─────────────
+
+  private controlAudit(tenantId: string, event: string, resource: string, detail: string): void {
+    this.db
+      .query("INSERT INTO control_audit (tenant_id, event, resource, detail, created_at) VALUES (?, ?, ?, ?, ?)")
+      .run(tenantId, event, resource, detail, nowSec());
+  }
+
+  /** Grant or re-pin a pack. Default deny: no row means no entitlement. */
+  grantPack(tenantId: string, packId: string, version: string): PackEntitlement {
+    this.requireTenant(tenantId);
+    if (!/^[a-z0-9][a-z0-9-]{1,63}$/.test(packId)) throw new TenantError("invalid_room", `invalid pack id: ${JSON.stringify(packId)}`);
+    if (!/^\d+\.\d+\.\d+(?:[-+][0-9A-Za-z.-]+)?$/.test(version)) {
+      throw new TenantError("invalid_room", `invalid pack version: ${JSON.stringify(version)}`);
+    }
+    const existing = this.packEntitlement(tenantId, packId);
+    const previous = existing && existing.version !== version ? existing.version : (existing?.previousVersion ?? null);
+    this.db
+      .query(
+        `INSERT INTO pack_entitlements (tenant_id, pack_id, version, previous_version, updated_at)
+         VALUES (?, ?, ?, ?, ?)
+         ON CONFLICT (tenant_id, pack_id)
+         DO UPDATE SET version = excluded.version, previous_version = excluded.previous_version, updated_at = excluded.updated_at`,
+      )
+      .run(tenantId, packId, version, previous, nowSec());
+    this.controlAudit(tenantId, "pack.grant", packId, `version=${version} previous=${previous ?? ""}`);
+    return this.packEntitlement(tenantId, packId)!;
+  }
+
+  revokePack(tenantId: string, packId: string): boolean {
+    this.requireTenant(tenantId);
+    const before = this.packEntitlement(tenantId, packId);
+    if (!before) return false;
+    this.db.query("DELETE FROM pack_entitlements WHERE tenant_id = ? AND pack_id = ?").run(tenantId, packId);
+    this.controlAudit(tenantId, "pack.revoke", packId, `version=${before.version}`);
+    return true;
+  }
+
+  packEntitlement(tenantId: string, packId: string): PackEntitlement | null {
+    const row = this.db
+      .query("SELECT * FROM pack_entitlements WHERE tenant_id = ? AND pack_id = ?")
+      .get(tenantId, packId) as
+      | { tenant_id: string; pack_id: string; version: string; previous_version: string | null; updated_at: number }
+      | null;
+    return row
+      ? { tenantId: row.tenant_id, packId: row.pack_id, version: row.version, previousVersion: row.previous_version, updatedAt: row.updated_at }
+      : null;
+  }
+
+  listPackEntitlements(tenantId: string): PackEntitlement[] {
+    this.requireTenant(tenantId);
+    return (
+      this.db.query("SELECT * FROM pack_entitlements WHERE tenant_id = ? ORDER BY pack_id").all(tenantId) as Array<{
+        tenant_id: string;
+        pack_id: string;
+        version: string;
+        previous_version: string | null;
+        updated_at: number;
+      }>
+    ).map((row) => ({
+      tenantId: row.tenant_id,
+      packId: row.pack_id,
+      version: row.version,
+      previousVersion: row.previous_version,
+      updatedAt: row.updated_at,
+    }));
+  }
+
+  entitledPackIds(tenantId: string): Set<string> {
+    return new Set(this.listPackEntitlements(tenantId).map((e) => e.packId));
+  }
+
+  /** Roll back to the previous pin. Returns null when there is nowhere to roll back to. */
+  rollbackPack(tenantId: string, packId: string): PackEntitlement | null {
+    const current = this.packEntitlement(tenantId, packId);
+    if (!current?.previousVersion) return null;
+    const rolled = this.grantPack(tenantId, packId, current.previousVersion);
+    this.controlAudit(tenantId, "pack.rollback", packId, `from=${current.version} to=${rolled.version}`);
+    return rolled;
+  }
+
+  controlAuditEvents(tenantId: string, limit = 100): ControlAuditEvent[] {
+    this.requireTenant(tenantId);
+    const n = Math.min(1000, Math.max(1, Math.trunc(limit)));
+    return (
+      this.db.query("SELECT * FROM control_audit WHERE tenant_id = ? ORDER BY id DESC LIMIT ?").all(tenantId, n) as Array<{
+        id: number;
+        tenant_id: string;
+        event: string;
+        resource: string;
+        detail: string;
+        created_at: number;
+      }>
+    ).map((row) => ({
+      id: row.id,
+      tenantId: row.tenant_id,
+      event: row.event,
+      resource: row.resource,
+      detail: row.detail,
+      createdAt: row.created_at,
+    }));
+  }
+
+  /** Portable tenant export: registry, entitlements/pins and control audit. No secrets. */
+  exportTenant(tenantId: string): Record<string, unknown> {
+    const tenant = this.requireTenant(tenantId);
+    return {
+      format: "harbor-tenant-export/v1",
+      tenant,
+      packs: this.listPackEntitlements(tenantId),
+      tokens: this.listTokens(tenantId).map((t) => ({ ...t })),
+      controlAudit: this.controlAuditEvents(tenantId, 1000),
+    };
+  }
+
   // ── Per-tenant Environment ─────────────────────────────────────────────────
 
   /**
@@ -1006,7 +1154,7 @@ export class ControlPlane {
     const config = mtime > 0 ? Config.load(cfgPath) : Config.defaults();
     const env = new Environment(root, config, mtime > 0 ? cfgPath : null);
     for (const [label, path] of [
-      ["paths.skills_dir", env.skillsDir],
+      ...env.skillsDirs.map((path, i) => [`paths.skills_dir[${i}]`, path] as const),
       ["paths.state_dir", env.stateDir],
     ] as const) {
       if (!isRealPathWithin(path, root)) {
