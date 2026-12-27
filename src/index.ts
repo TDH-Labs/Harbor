@@ -43,6 +43,7 @@ export {
   Capability,
   auditLog,
   auditRead,
+  auditVerify,
   auditDenialsToday,
   checkSkillAccess,
   checkMcpAccess,
@@ -218,6 +219,60 @@ export type {
   RouteSkillsOptions,
 } from "./skills.ts";
 
+// ── Governed packs: contracts, provenance, adapters, gateway ────────────────
+export {
+  APPROVALS,
+  BLAST_RADII,
+  CHECK_TYPES,
+  buildContractIndex,
+  checkContractLinks,
+  contractSummary,
+  estimateContractTokens,
+  parseContract,
+  parseFrontmatter,
+  readContract,
+  validateContract,
+  walkTest,
+} from "./contracts.ts";
+export type {
+  Approval,
+  BlastRadius,
+  CheckType,
+  ContractCheck,
+  ContractIndexEntry,
+  ContractInput,
+  ContractIssue,
+  ContractOutput,
+  ContractParseResult,
+  SkillContract,
+  WalkTestResult,
+} from "./contracts.ts";
+export { readPackManifest, searchEntitledContracts, validatePack, validatePackManifest } from "./packs.ts";
+export type { EntitledPack, PackIssue, PackManifest, PackSkillRef } from "./packs.ts";
+export { HarborGateway, defaultCheck, redactSecrets } from "./adapters.ts";
+export { PackRegistry, contractSummaryText, entitledPackSkills, governedVisible, inputHash, resolveGovernedSkill } from "./enforcement.ts";
+export type { GovernedContext, GovernedResolution, PackRegistryIssue, RegisteredPackSkill } from "./enforcement.ts";
+export { ComposioConnector, FrappeConnector, N8nExecutor, TemporalExecutor, WindmillExecutor, envSecretProvider } from "./vendor-adapters.ts";
+export type { ComposioOptions, FrappeOptions, FrappeSiteConfig, HttpAdapterOptions, N8nOptions, SecretProvider, TemporalOptions, WindmillOptions } from "./vendor-adapters.ts";
+export { loadAdapterConfig } from "./adapter-config.ts";
+export type { AdapterConfigResult } from "./adapter-config.ts";
+export { createBackup, restoreBackup, verifyBackup } from "./backup.ts";
+export type { BackupManifest } from "./backup.ts";
+export type {
+  CheckContext,
+  CheckRunner,
+  ConnectorAdapter,
+  ConnectorCall,
+  ExecutionRequest,
+  ExecutionResult,
+  ExecutorAdapter,
+  GatewayAuditEvent,
+  GatewayOptions,
+  IdentityAdapter,
+  StorageAdapter,
+  VerifiedIdentity,
+} from "./adapters.ts";
+
 // ── Multi-tenant control plane + service definitions (Harbor Server) ─────────
 // The HTTP server itself (`harbor-tugboat/http-server`) is a subpath export, like
 // the MCP server: it imports this barrel, so it cannot also be re-exported from it.
@@ -226,7 +281,10 @@ export type {
   AuthFailure,
   AuthResult,
   ChargeResult,
+  ControlAuditEvent,
+  GovernedApproval,
   CreateTokenOptions,
+  PackEntitlement,
   PrincipalRecord,
   PrincipalStatus,
   UsageLimits,

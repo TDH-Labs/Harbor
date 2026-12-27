@@ -43,8 +43,7 @@ Every row was verified against the code, not the README.
 | G12 | The hypervisor event bus (`emitHypervisorEvent`) is process-global. Any shared dashboard would show every tenant's events. | `src/audit.ts` | Blocker for a shared dashboard | Deferred (Section 8); server does not expose it |
 | G13 | In Core, a *configured* room with an empty `skills` list is **unrestricted** for `read_skill` (`roomSkillAllowed`: "empty ⇒ no restriction"). Removing a room's last skill lets that room read the whole pool — a cross-room read. Found while running the quickstart end to end, not by inspection. | `src/isolation.ts` `roomSkillAllowed` | High on a server | Phase 2b (`strictRoom` on server sessions; Core default unchanged, documented) |
 
-Also noted, not changed (owner's call): `README.md` says "All rights reserved"
-while `LICENSE` is MIT.
+Licensing resolved 2026-12-27: Apache-2.0 open core, paid packs/hosting (docs/LICENSING.md).
 
 ## 3. Reference product: HQ (hqforwork.com) — second-hand
 
@@ -197,7 +196,7 @@ Budgets in Server mode are cooperative cost control, not a hard tenant quota.
 - **Core ⇄ Cloud sync and Slack-resident agents** (HQ parity items) — not
   started; design after the server is proven.
 - **Analysis of hqforwork.com from the source** — blocked by network policy.
-- **`README.md` "All rights reserved" vs MIT `LICENSE`** — owner decision.
+- Licensing: Apache-2.0 open core, paid packs/hosting.
 
 ## 9. What shipped
 

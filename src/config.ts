@@ -212,6 +212,7 @@ export const DEFAULT_CAPABILITIES: readonly string[] = [
   "search_skills",
   "activate_skill",
   "deactivate_skill",
+  "contract_summary",
 ];
 
 // ── Errors ───────────────────────────────────────────────────────────────────

@@ -63,6 +63,8 @@ import {
   routeTurn,
 } from "harbor-tugboat";
 import { agentFacingReason } from "../src/sensitivity.ts";
+import { contractSummaryText, entitledPackSkills, governedVisible, inputHash, packVisible, readPackSkillContent, resolveGovernedSkill, summaryKey } from "../src/enforcement.ts";
+import { contractSummary } from "../src/contracts.ts";
 import { homedir } from "node:os";
 import { join } from "node:path";
 import pkg from "../package.json" with { type: "json" };
@@ -229,6 +231,37 @@ export const TOOL_DEFINITIONS = [
     },
   },
   {
+    name: "contract_summary",
+    description: "Return the governed contract summary for an entitled pack skill before loading full instructions. Includes inputs, checks, tools, blast radius, approval, forbidden actions, executor and egress.",
+    inputSchema: { type: "object", properties: { skill_name: { type: "string" } }, required: ["skill_name"] },
+  },
+  {
+    name: "gateway_call",
+    description: "Call an external tool through Harbor's gateway for an entitled pack skill. Enforces contract tool allowlist, approval, idempotency, checks, tenant connector mapping and audit. Secrets never leave the gateway.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        skill_name: { type: "string" }, tool: { type: "string" }, input: { type: "object" },
+        idempotency_key: { type: "string" }, approval_id: { type: "string" },
+        approved_by: { type: "string" }, approved_at: { type: "string" },
+      },
+      required: ["skill_name", "tool"],
+    },
+  },
+  {
+    name: "execute_workflow",
+    description: "Execute a governed workflow through its named deterministic/adapter executor via Harbor's gateway. Contract tools must include workflow.execute.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        skill_name: { type: "string" }, input: { type: "object" },
+        idempotency_key: { type: "string" }, approval_id: { type: "string" },
+        approved_by: { type: "string" }, approved_at: { type: "string" },
+      },
+      required: ["skill_name"],
+    },
+  },
+  {
     name: "agy_session_search",
     description:
       "Search across all Antigravity sessions, artifacts, files touched, and SQLite FTS5 " +
@@ -338,8 +371,19 @@ export function createMcpServer(options: McpServerOptions = {}): McpServer {
   );
   const activateSkillGated = gate("activate_skill", activateSkillImpl);
   const deactivateSkillGated = gate("deactivate_skill", deactivateSkillImpl);
+  const contractSummaryGated = gate("contract_summary", contractSummaryImpl);
+  const gatewayCallGated = gate("external_tool", gatewayCallImpl);
+  const executeWorkflowGated = gate("execute_workflow", executeWorkflowImpl);
 
   async function dispatchTool(name: string, args: Record<string, unknown>): Promise<ToolResult> {
+    // Operator-host tools are Core-only. A strict (Harbor Server) session must
+    // never search or rebuild the operator's Antigravity history.
+    if (name.startsWith("agy_") && (currentGateContext().session.strictRoom || !currentGateContext().session.has(Capability.ADMIN))) {
+      const { env, session } = currentGateContext();
+      const reason = "operator-host tools require Core admin capability and are not available on Harbor Server";
+      audit.deny(session.sessionId, name, "", reason, { room: session.room, agentId: session.agentId, env });
+      return errorResult(`access denied: ${reason}.`);
+    }
     switch (name) {
       case "search_skills": {
         const query = typeof args.query === "string" ? args.query.trim() : "";
@@ -365,6 +409,22 @@ export function createMcpServer(options: McpServerOptions = {}): McpServer {
         const skill = typeof args.skill_name === "string" ? args.skill_name.trim() : "";
         if (!skill) return errorResult("read_skill: skill_name is required.");
         return readSkillGated(skill);
+      }
+      case "contract_summary": {
+        const skill = typeof args.skill_name === "string" ? args.skill_name.trim() : "";
+        if (!skill) return errorResult("contract_summary: skill_name is required.");
+        return contractSummaryGated(skill);
+      }
+      case "gateway_call": {
+        const skill = typeof args.skill_name === "string" ? args.skill_name.trim() : "";
+        const tool = typeof args.tool === "string" ? args.tool.trim() : "";
+        if (!skill || !tool) return errorResult("gateway_call: skill_name and tool are required.");
+        return gatewayCallGated(skill, tool, args);
+      }
+      case "execute_workflow": {
+        const skill = typeof args.skill_name === "string" ? args.skill_name.trim() : "";
+        if (!skill) return errorResult("execute_workflow: skill_name is required.");
+        return executeWorkflowGated(skill, args);
       }
       case "list_skills": {
         const room = typeof args.room === "string" && args.room ? args.room : undefined;
@@ -457,8 +517,24 @@ export function createMcpServer(options: McpServerOptions = {}): McpServer {
       case "ping":
         return isNotification ? null : ok(id, {});
 
-      case "tools/list":
-        return isNotification ? null : ok(id, { tools: TOOL_DEFINITIONS });
+      case "tools/list": {
+        if (isNotification) return null;
+        let tools: readonly (typeof TOOL_DEFINITIONS)[number][] = TOOL_DEFINITIONS;
+        try {
+          const ctx = resolveContext(request);
+          if (ctx.session.strictRoom) tools = TOOL_DEFINITIONS.filter((t) => !t.name.startsWith("agy_"));
+          tools = tools.filter((t) => {
+            if (t.name === "gateway_call") return !!ctx.governed?.gateway && ctx.session.has(Capability.EXTERNAL_TOOL);
+            if (t.name === "execute_workflow") return !!ctx.governed?.gateway && ctx.session.has(Capability.EXECUTE_WORKFLOW);
+            if (t.name === "contract_summary") return ctx.session.has(Capability.CONTRACT_SUMMARY);
+            return true;
+          });
+        } catch {
+          // Context resolution failure must not widen the catalog.
+          tools = TOOL_DEFINITIONS.filter((t) => !t.name.startsWith("agy_") && !["gateway_call","execute_workflow"].includes(t.name));
+        }
+        return ok(id, { tools });
+      }
 
       case "tools/call": {
         const params = request.params ?? {};
@@ -528,13 +604,21 @@ async function searchSkillsImpl(
     return errorResult(`access denied: ${reason}.`);
   }
   const room = roomOverride ?? session.room;
-  const results = searchSkills(env, query, room, limit, (sk) => session.sensitivityAllowed(env, sk.name, room));
-  if (results.length === 0) {
+  const governed = currentGateContext().governed;
+  const visible = new Set(session.filterVisible(env, listSkills(env, room), room).filter((s)=>governedVisible(governed,s.name)).map((s) => s.name));
+  const legacyResults = searchSkills(env, query, room, limit, (sk) => visible.has(sk.name));
+  const terms = query.toLowerCase().split(/[^a-z0-9]+/).filter(Boolean);
+  const packResults = entitledPackSkills(governed, (e)=>packVisible(governed, env, session, e))
+    .filter((e)=>terms.length===0 || terms.some((t)=>[e.skillId,e.description,...e.contract.triggers,...e.contract.tools].join(" ").toLowerCase().includes(t)))
+    .map((e)=>({ name:e.skillId, description:e.description, score:100, pack:e }));
+  const merged = [...packResults, ...legacyResults.filter((r)=>!packResults.some((p)=>p.name===r.name)).map((r)=>({...r,pack:undefined}))].slice(0, Math.max(1, Math.min(50, limit)));
+  if (merged.length === 0) {
     return text(`No skills matched query '${query}' in room '${room}'.`);
   }
-  const lines = [`Matching skills in room '${room}' (${results.length}):`, ""];
-  for (const s of results) {
+  const lines = [`Matching skills in room '${room}' (${merged.length}):`, ""];
+  for (const s of merged) {
     lines.push(`- ${s.name}: ${s.description || "(see SKILL.md)"}`);
+    if ((s as any).pack) { lines.push(`  contract: ${JSON.stringify(contractSummary((s as any).pack.contract))}`); }
   }
   lines.push("", "To load a skill sequentially, call: activate_skill({ skill_name: '<name>' })");
   return text(lines.join("\n"));
@@ -564,10 +648,97 @@ function quotaRefusal(tool: string, skillName: string, tokens: number): ToolResu
   return errorResult(`quota exceeded: ${q.reason}`);
 }
 
+function governedEntryOrError(skillName: string): { entry?: any; error?: ToolResult } {
+  const { env, session, governed } = currentGateContext();
+  const resolved = resolveGovernedSkill(governed, skillName);
+  if (resolved.kind === "denied") {
+    audit.deny(session.sessionId, "contract_summary", skillName, resolved.reason, { room: session.room, agentId: session.agentId, env });
+    governed?.controlAudit?.("pack.deny", skillName, resolved.reason);
+    return { error: errorResult(`access denied: skill '${skillName}' not in room '${session.room}'.`) };
+  }
+  if (resolved.kind !== "entitled") return { error: errorResult(`skill '${skillName}' has no governed contract.`) };
+  if (!packVisible(governed, env, session, resolved.entry)) return { error: errorResult(`access denied: skill '${skillName}' not in room '${session.room}'.`) };
+  return { entry: resolved.entry };
+}
+
+async function contractSummaryImpl(skillName: string): Promise<ToolResult> {
+  const { env, session, governed } = currentGateContext();
+  const { entry, error } = governedEntryOrError(skillName);
+  if (error) return error;
+  const summaryText = contractSummaryText(entry);
+  const refused = quotaRefusal("contract_summary", skillName, Math.ceil(summaryText.length / 4));
+  if (refused) return refused;
+  session.contractSummariesSeen.add(summaryKey(entry));
+  audit.allow(session.sessionId, "contract_summary", skillName, `${entry.packId}@${entry.packVersion}`, { room: session.room, agentId: session.agentId, env });
+  governed?.controlAudit?.("contract.summary", `${entry.packId}/${skillName}`, `version=${entry.packVersion} principal=${governed.principal}`);
+  return text(summaryText);
+}
+
+async function gatewayCallImpl(skillName: string, tool: string, args: Record<string, unknown>): Promise<ToolResult> {
+  const { env, session, governed } = currentGateContext();
+  if (!governed?.gateway) return errorResult("gateway_call: no gateway configured for this tenant.");
+  const { entry, error } = governedEntryOrError(skillName);
+  if (error) return error;
+  const callKey = `${summaryKey(entry)}:gateway:${tool}:${inputHash(args.input ?? {})}`;
+  if (!session.contractSummaryCalls.has(callKey)) {
+    session.contractSummaryCalls.set(callKey, "shown");
+    session.contractSummariesSeen.add(summaryKey(entry));
+    audit.allow(session.sessionId, "contract_summary", skillName, "shown before gateway_call", { room: session.room, agentId: session.agentId, env });
+    return text(contractSummaryText(entry) + "\n\nGateway call not executed yet. Review the contract, then call gateway_call again with the same tool and input.");
+  }
+  const approval = typeof args.approval_id === "string" && args.approval_id
+    ? { approvedBy: typeof args.approved_by === "string" ? args.approved_by : "", approvedAt: typeof args.approved_at === "string" ? args.approved_at : new Date().toISOString(), approvalId: args.approval_id }
+    : undefined;
+  const result = await governed.gateway.callTool({
+    identity: { tenantId: governed.tenantId, principal: governed.principal, room: session.room, packIds: governed.entitlements.map((e)=>e.packId) },
+    contract: entry.contract, packId: entry.packId, tool, input: args.input ?? {},
+    ...(typeof args.idempotency_key === "string" ? { idempotencyKey: args.idempotency_key } : {}),
+    ...(approval ? { approval } : {}),
+  });
+  if (result.ok) { const refused = quotaRefusal("gateway_call", skillName, Math.ceil(JSON.stringify(result.output ?? "").length / 4)); if (refused) return refused; }
+  audit[result.ok ? "allow" : "deny"](session.sessionId, "gateway_call", `${skillName}:${tool}`, result.ok ? "completed" : (result.error ?? "failed"), { room: session.room, agentId: session.agentId, env });
+  return result.ok ? text(JSON.stringify({ ok:true, output: result.output ?? null, egress: result.egress ?? entry.contract.egress }, null, 2)) : errorResult(`gateway_call failed: ${result.error ?? "unknown error"}`);
+}
+
+async function executeWorkflowImpl(skillName: string, args: Record<string, unknown>): Promise<ToolResult> {
+  const { env, session, governed } = currentGateContext();
+  if (!governed?.gateway) return errorResult("execute_workflow: no gateway configured for this tenant.");
+  const { entry, error } = governedEntryOrError(skillName);
+  if (error) return error;
+  const callKey = `${summaryKey(entry)}:workflow:${inputHash(args.input ?? {})}`;
+  if (!session.contractSummaryCalls.has(callKey)) {
+    session.contractSummaryCalls.set(callKey, "shown");
+    session.contractSummariesSeen.add(summaryKey(entry));
+    audit.allow(session.sessionId, "contract_summary", skillName, "shown before execute_workflow", { room: session.room, agentId: session.agentId, env });
+    return text(contractSummaryText(entry) + "\n\nWorkflow not executed yet. Review the contract, then call execute_workflow again with the same input.");
+  }
+  const approval = typeof args.approval_id === "string" && args.approval_id
+    ? { approvedBy: typeof args.approved_by === "string" ? args.approved_by : "", approvedAt: typeof args.approved_at === "string" ? args.approved_at : new Date().toISOString(), approvalId: args.approval_id }
+    : undefined;
+  const result = await governed.gateway.executeWorkflow({
+    identity: { tenantId: governed.tenantId, principal: governed.principal, room: session.room, packIds: governed.entitlements.map((e)=>e.packId) },
+    contract: entry.contract, packId: entry.packId, input: args.input ?? {},
+    ...(typeof args.idempotency_key === "string" ? { idempotencyKey: args.idempotency_key } : {}),
+    ...(approval ? { approval } : {}),
+  });
+  if (result.ok) { const refused = quotaRefusal("execute_workflow", skillName, Math.ceil(JSON.stringify(result.output ?? "").length / 4)); if (refused) return refused; }
+  audit[result.ok ? "allow" : "deny"](session.sessionId, "execute_workflow", skillName, result.ok ? "completed" : (result.error ?? "failed"), { room: session.room, agentId: session.agentId, env });
+  return result.ok ? text(JSON.stringify({ ok:true, output: result.output ?? null, egress: result.egress ?? entry.contract.egress }, null, 2)) : errorResult(`execute_workflow failed: ${result.error ?? "unknown error"}`);
+}
+
 /** Activate a skill for sequential execution, debiting the budget and setting session activeSkill. */
 async function activateSkillImpl(skillName: string): Promise<ToolResult> {
-  const { env, session } = currentGateContext();
-  const detail = getSkill(env, skillName);
+  const { env, session, governed } = currentGateContext();
+  const resolved = resolveGovernedSkill(governed, skillName);
+  if (resolved.kind === "entitled" && !session.contractSummariesSeen.has(summaryKey(resolved.entry))) {
+    session.contractSummariesSeen.add(summaryKey(resolved.entry));
+    audit.allow(session.sessionId, "contract_summary", skillName, "shown before activate_skill", { room: session.room, agentId: session.agentId, env });
+    governed?.controlAudit?.("contract.summary", `${resolved.entry.packId}/${skillName}`, `version=${resolved.entry.packVersion} principal=${governed.principal}`);
+    return text(contractSummaryText(resolved.entry));
+  }
+  const detail = resolved.kind === "entitled"
+    ? { name: skillName, description: resolved.entry.description, room: session.room, rooms: [session.room], dir: resolved.entry.skillDir, skillMd: resolved.entry.skillMd, content: readPackSkillContent(resolved.entry), recommendedTools: resolved.entry.contract.tools }
+    : getSkill(env, skillName);
   if (!detail || !detail.skillMd) {
     return errorResult(`skill '${skillName}' not found in the pool.`);
   }
@@ -649,8 +820,17 @@ async function deactivateSkillImpl(): Promise<ToolResult> {
 
 /** Load a skill's content, debiting the session budget. Runs only if gate allows. */
 async function readSkillImpl(skillName: string): Promise<ToolResult> {
-  const { env, session } = currentGateContext();
-  const detail = getSkill(env, skillName);
+  const { env, session, governed } = currentGateContext();
+  const resolved = resolveGovernedSkill(governed, skillName);
+  if (resolved.kind === "entitled" && !session.contractSummariesSeen.has(summaryKey(resolved.entry))) {
+    session.contractSummariesSeen.add(summaryKey(resolved.entry));
+    audit.allow(session.sessionId, "contract_summary", skillName, "shown before read_skill", { room: session.room, agentId: session.agentId, env });
+    governed?.controlAudit?.("contract.summary", `${resolved.entry.packId}/${skillName}`, `version=${resolved.entry.packVersion} principal=${governed.principal}`);
+    return text(contractSummaryText(resolved.entry));
+  }
+  const detail = resolved.kind === "entitled"
+    ? { name: skillName, description: resolved.entry.description, room: session.room, rooms: [session.room], dir: resolved.entry.skillDir, skillMd: resolved.entry.skillMd, content: readPackSkillContent(resolved.entry), recommendedTools: resolved.entry.contract.tools }
+    : getSkill(env, skillName);
   if (!detail || !detail.skillMd) {
     return errorResult(`skill '${skillName}' not found in the pool.`);
   }
@@ -680,7 +860,7 @@ async function readSkillImpl(skillName: string): Promise<ToolResult> {
     agentId: session.agentId,
     env,
   });
-  return text(detail.content);
+  return text(resolved.kind === "entitled" ? contractSummaryText(resolved.entry) + "\n\n---\n\n" + detail.content : detail.content);
 }
 
 /** List the skills in the session's room (or an authorized room override). */
@@ -697,7 +877,10 @@ async function listSkillsImpl(roomOverride?: string): Promise<ToolResult> {
     return errorResult(`access denied: ${reason}.`);
   }
   const room = roomOverride ?? session.room;
-  const skills = session.filterVisible(env, listSkills(env, room), room);
+  const governed = currentGateContext().governed;
+  const legacySkills = session.filterVisible(env, listSkills(env, room), room).filter((s)=>governedVisible(governed,s.name));
+  const packSkills = entitledPackSkills(governed, (e)=>packVisible(governed, env, session, e)).map((e)=>({ name:e.skillId, description:e.description, room, rooms:[room], dir:e.skillDir }));
+  const skills = [...legacySkills.filter((s)=>!packSkills.some((p)=>p.name===s.name)), ...packSkills].sort((a,b)=>a.name.localeCompare(b.name));
   if (skills.length === 0) {
     return text(`No skills available in room '${room}'.`);
   }

@@ -39,6 +39,9 @@ import { AgentSession, createSession } from "./isolation.ts";
 import { audit } from "./audit.ts";
 import { ControlPlane, PRINCIPAL_RE, TenantError, tokenHandle, usageSubject, type AuthResult } from "./tenants.ts";
 import type { Sensitivity } from "./sensitivity.ts";
+import { PackRegistry, type GovernedContext } from "./enforcement.ts";
+import { HarborGateway, type CheckRunner, type ConnectorAdapter, type ExecutorAdapter } from "./adapters.ts";
+import type { BlastRadius } from "./contracts.ts";
 
 export const DEFAULT_SERVER_PORT = 8787;
 export const DEFAULT_SERVER_HOST = "127.0.0.1";
@@ -79,6 +82,16 @@ export interface ServerOptions {
   tenantIdleSeconds?: number;
   /** Clock in ms (tests). */
   now?: () => number;
+  /** Governed pack roots. Default: <dataDir>/packs. */
+  packRoots?: string[];
+  /** Connector adapter for gateway_call. Secrets stay server-side in the adapter. */
+  connector?: ConnectorAdapter;
+  executors?: Record<string, ExecutorAdapter>;
+  checkRunner?: CheckRunner;
+  toolRisk?: Record<string, BlastRadius>;
+  requireToolRisk?: boolean;
+  packBindings?: Record<string, { connectorKind?: string; executors?: string[] }>;
+  connectorIdentity?: (tenantId: string) => string;
 }
 
 interface HttpSession {
@@ -167,6 +180,43 @@ export function createServerHandler(options: ServerOptions): ServerHandler {
   Environment.lockDefault("Harbor Server is multi-tenant: every call must use an explicit tenant Environment");
 
   const sessions = new Map<string, HttpSession>();
+  let registryCache: { key: string; registry: PackRegistry } | null = null;
+  function packRegistry(): PackRegistry {
+    const roots = options.packRoots ?? [cp.packsDir];
+    // Reload per request is too costly for large packs; key by roots and let
+    // operator restart / pack install in a new process refresh. Entitlements
+    // and pins are still re-read from control.db on every request.
+    const key = roots.join("\n") + "\n" + PackRegistry.fingerprint(roots);
+    if (!registryCache || registryCache.key !== key) {
+      registryCache = { key, registry: PackRegistry.load(roots) };
+      for (const issue of registryCache.registry.issues) log({ event: "pack_registry_issue", path: issue.path, issues: issue.issues });
+    }
+    return registryCache.registry;
+  }
+  const governedGateway = (options.connector || options.executors) ? new HarborGateway({
+    ...(options.connector ? { connector: options.connector } : {}),
+    ...(options.executors ? { executors: options.executors } : {}),
+    ...(options.checkRunner ? { checkRunner: options.checkRunner } : {}),
+    ...(options.toolRisk ? { toolRisk: options.toolRisk } : {}),
+    ...(options.requireToolRisk ? { requireToolRisk: true } : {}),
+    ...(options.packBindings ? { packBindings: options.packBindings } : {}),
+    idempotencyStore: cp.governedIdempotencyStore(),
+    ...(options.connectorIdentity ? { connectorIdentity: options.connectorIdentity } : {}),
+    pinnedVersion: (tenantId, packId) => cp.packEntitlement(tenantId, packId)?.version ?? null,
+    audit: (event) => {
+      cp.recordControlAudit(event.tenantId, `gateway.${event.decision}`, `${event.contractId}:${event.tool}`, `${event.reason} principal=${event.principal} egress=${event.egress.join(",")} idempotency=${event.idempotencyKeyHash}`);
+    },
+    verifyApproval: (request, contract) => {
+      if (!request.approvalId) return false;
+      const approval = cp.consumeGovernedApproval(request.approvalId, {
+        tenantId: request.tenantId, principal: request.principal,
+        ...(request.approval?.approvedBy ? { approver: request.approval.approvedBy } : {}),
+        packId: request.packId, contractId: request.contractId, contractVersion: request.contractVersion, tool: request.tool,
+        inputHash: request.inputHash, level: contract.permissions.approval,
+      });
+      return approval ? approval.approver : false;
+    },
+  }) : undefined;
   const tenantIdleMs = (options.tenantIdleSeconds ?? 600) * 1000;
   /** Last request per tenant — drives release of idle tenants' database handles. */
   const tenantLastActive = new Map<string, number>();
@@ -411,7 +461,17 @@ export function createServerHandler(options: ServerOptions): ServerHandler {
         return r.ok ? { ok: true } : { ok: false, reason: r.reason };
       },
     };
-    const ctx: GateContext = { env, session: session.agent, quota };
+    const entitlements = cp.listPackEntitlements(auth.tenantId);
+    const governed: GovernedContext = {
+      tenantId: auth.tenantId,
+      principal: auth.principal || `token:${auth.tokenId}`,
+      room: auth.room,
+      entitlements,
+      registry: packRegistry(),
+      controlAudit: (event, resource, detail) => cp.recordControlAudit(auth.tenantId, event, resource, detail),
+    };
+    if (governedGateway) governed.gateway = governedGateway;
+    const ctx: GateContext = { env, session: session.agent, quota, governed };
     // trustConfigSystemOneUrl:false — a tenant's config must not be able to aim
     // the server's outbound requests at an arbitrary host (SSRF).
     const server = createMcpServer({ env, resolveContext: () => ctx, trustConfigSystemOneUrl: false });

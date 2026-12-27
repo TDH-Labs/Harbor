@@ -43,6 +43,7 @@ import { normalizeRoomEnv } from "./config.ts";
 import { deny, allow, emitHypervisorEvent } from "./audit.ts";
 import { hasLiveGrant } from "./approval.ts";
 import { denialReason, effectiveSensitivity, type Sensitivity } from "./sensitivity.ts";
+import { packVisible, resolveGovernedSkill, type GovernedContext } from "./enforcement.ts";
 
 /** Contract-named alias for the isolation error (BUILD_BRIEF / phase interface). */
 export { AccessDenied as AccessDeniedError } from "./isolation.ts";
@@ -50,7 +51,7 @@ export { AccessDenied as AccessDeniedError } from "./isolation.ts";
 const nowSec = (): number => Date.now() / 1000;
 
 /** Tools whose first argument is a skill name and so get room-skill allowlist gating. */
-const SKILL_GATED_TOOLS = new Set<string>(["read_skill", "read_skill_digest", "activate_skill"]);
+const SKILL_GATED_TOOLS = new Set<string>(["read_skill", "read_skill_digest", "activate_skill", "contract_summary", "external_tool", "execute_workflow"]);
 
 /**
  * Tools whose first argument is an optional ROOM OVERRIDE (list-shaped tools:
@@ -98,6 +99,8 @@ export interface GateContext {
   session: AgentSession;
   /** Optional delivery quota (Harbor Server sets it; Harbor Core has none). */
   quota?: DeliveryQuota;
+  /** Authenticated tenant pack entitlements/pins/registry/gateway (Harbor Server). */
+  governed?: GovernedContext;
 }
 
 /**
@@ -176,7 +179,7 @@ export function gate<A extends unknown[], R>(
 ): (...args: A) => Promise<R> {
   const tool = String(toolName);
   return async (...args: A): Promise<R> => {
-    const { env, session } = currentGateContext();
+    const { env, session, governed } = currentGateContext();
     const skillGated = SKILL_GATED_TOOLS.has(tool);
     const resource = skillGated ? String(args[0] ?? "") : "";
 
@@ -198,7 +201,19 @@ export function gate<A extends unknown[], R>(
     }
 
     // 2. Room-skill allowlist check for skill-loading tools.
-    if (skillGated && resource && !session.roomSkillAllowed(env, resource)) {
+    const governedResolution = skillGated && resource ? resolveGovernedSkill(governed, resource) : { kind: "legacy" as const };
+    if (skillGated && resource && governedResolution.kind === "denied") {
+      deny(session.sessionId, tool, resource, governedResolution.reason, { room: session.room, agentId: session.agentId, env });
+      governed?.controlAudit?.("pack.deny", resource, governedResolution.reason);
+      throw new AccessDenied(`skill '${resource}' not in room '${session.room}'`, { session, capability: tool, resource });
+    }
+    if (skillGated && resource && governedResolution.kind === "entitled" && !packVisible(governed, env, session, governedResolution.entry)) {
+      const reason = `skill '${resource}' not in room '${session.room}'`;
+      deny(session.sessionId, tool, resource, reason, { room: session.room, agentId: session.agentId, env });
+      governed?.controlAudit?.("pack.deny", resource, "room/sensitivity ceiling");
+      throw new AccessDenied(reason, { session, capability: tool, resource });
+    }
+    if (skillGated && resource && governedResolution.kind !== "entitled" && !session.roomSkillAllowed(env, resource)) {
       // A live, time-boxed approval grant (docs/SPEC_hardening.md step 2,
       // approval.ts) turns this from a silent wall into a doorbell: a human
       // ran `harbor approval grant` for exactly this (session, room, resource)
@@ -250,7 +265,7 @@ export function gate<A extends unknown[], R>(
     // denied under a ceiling (see sensitivity.ts). The audit row carries the
     // true reason; the AGENT is given the same words as an out-of-room skill, so
     // a capped token cannot probe which skill names exist above its ceiling.
-    if (skillGated && resource && !session.sensitivityAllowed(env, resource)) {
+    if (skillGated && resource && governedResolution.kind !== "entitled" && !session.sensitivityAllowed(env, resource)) {
       const reason = denialReason(resource, effectiveSensitivity(env.config, session.room, resource), session.maxSensitivity as Sensitivity);
       deny(session.sessionId, tool, resource, reason, {
         room: session.room,

@@ -16,7 +16,8 @@
 import { audit } from "./audit.ts";
 import type { GateContext } from "./gate.ts";
 import { Capability } from "./isolation.ts";
-import { listSkills, routeSkillsForTurn, sieveLimits, type TurnSieveResult } from "./skills.ts";
+import { listSkills, routeSkillsForTurn, sieveLimits, type SkillRecord, type TurnSieveResult } from "./skills.ts";
+import { entitledPackSkills, governedVisible, packVisible } from "./enforcement.ts";
 
 export interface RouteTurnResult {
   /** False when the request itself was refused (e.g. a cross-room override). */
@@ -59,7 +60,12 @@ export async function routeTurn(
 
   // A ceiling hides skills from routing too: they are neither offered to the
   // router nor returned, so the routed list never names what could not be read.
-  const available = session.filterVisible(env, listSkills(env, room), room);
+  const legacy = session.filterVisible(env, listSkills(env, room), room).filter((s) => governedVisible(ctx.governed, s.name));
+  const packRecords: SkillRecord[] = entitledPackSkills(ctx.governed, (e) => packVisible(ctx.governed, env, session, e)).map((e) => ({
+    name: e.skillId, description: e.description, room, rooms: [room], dir: e.skillDir,
+    recommendedTools: e.contract.tools,
+  }));
+  const available = [...legacy.filter((s)=>!packRecords.some((p)=>p.name===s.name)), ...packRecords];
   const so = env.config.systemOne;
   const sieve = await routeSkillsForTurn(prompt, room, available, {
     timeoutMs: so.timeoutMs,

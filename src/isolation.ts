@@ -53,6 +53,9 @@ export enum Capability {
   SCHEDULE = "schedule",
   COMPACT = "compact",
   AUDIT_READ = "audit_read",
+  CONTRACT_SUMMARY = "contract_summary",
+  EXTERNAL_TOOL = "external_tool",
+  EXECUTE_WORKFLOW = "execute_workflow",
   /** Unrestricted privilege (bypasses data/file room-gating). Bootstrap only. */
   ADMIN = "admin",
 }
@@ -119,6 +122,9 @@ export class AgentSession {
   readonly maxSensitivity: Sensitivity | null;
   activeSkill: string | null = null;
   activeSkillStartedAt: number | null = null;
+  /** Governed contract summaries already shown in this session (pack@version:skill@version). */
+  readonly contractSummariesSeen = new Set<string>();
+  readonly contractSummaryCalls = new Map<string,string>();
 
   constructor(init: AgentSessionInit) {
     this.room = init.room;
@@ -217,10 +223,20 @@ export class AgentSession {
     return withinCeiling(effectiveSensitivity(env.config, room, skillName), this.maxSensitivity);
   }
 
-  /** Drop the skills this session's ceiling forbids (all of them pass without a ceiling). */
+  /**
+   * Drop skills this session may not see. On a strict (server) session,
+   * visibility is the target room's explicit allowlist intersected with the
+   * sensitivity ceiling — assigned/default-room enumeration must never name a
+   * skill the session cannot read. Core keeps its single-operator behavior.
+   */
   filterVisible<T extends { name: string }>(env: Environment, skills: T[], room: string = this.room): T[] {
-    if (this.maxSensitivity === null) return skills;
-    return skills.filter((s) => this.sensitivityAllowed(env, s.name, room));
+    return skills.filter((s) => {
+      if (this.strictRoom && !this.has(Capability.ADMIN)) {
+        const allowed = env.config.roomSkillSet(room);
+        if (!allowed.has(s.name)) return false;
+      }
+      return this.sensitivityAllowed(env, s.name, room);
+    });
   }
 
   roomMcpAllowed(env: Environment, mcpServer: string): boolean {
@@ -392,7 +408,9 @@ CREATE TABLE IF NOT EXISTS audit_log (
     capability TEXT NOT NULL DEFAULT '',
     resource TEXT NOT NULL DEFAULT '',
     decision TEXT NOT NULL DEFAULT 'denied',
-    reason TEXT NOT NULL DEFAULT ''
+    reason TEXT NOT NULL DEFAULT '',
+    prev_hash TEXT NOT NULL DEFAULT '',
+    entry_hash TEXT NOT NULL DEFAULT ''
 );
 
 CREATE INDEX IF NOT EXISTS idx_audit_session ON audit_log(session_id);
@@ -411,6 +429,8 @@ export interface AuditEntry {
   resource: string;
   decision: Decision;
   reason: string;
+  prevHash: string;
+  entryHash: string;
 }
 
 export interface AuditLogInput {
@@ -447,28 +467,69 @@ function auditDb(env: Environment): Database {
     d.exec("PRAGMA journal_mode = WAL");
   }).db;
   db.exec(AUDIT_SCHEMA);
+  const cols = new Set((db.query("PRAGMA table_info(audit_log)").all() as Array<{name:string}>).map((c)=>c.name));
+  for (const [name, ddl] of [["prev_hash","prev_hash TEXT NOT NULL DEFAULT ''"],["entry_hash","entry_hash TEXT NOT NULL DEFAULT ''"]] as const) {
+    if (!cols.has(name)) {
+      try { db.exec(`ALTER TABLE audit_log ADD COLUMN ${ddl}`); }
+      catch (err) { if (!String((err as Error).message).includes("duplicate column")) throw err; }
+    }
+  }
+  db.exec("CREATE TABLE IF NOT EXISTS audit_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL)");
+  const marker = db.query("SELECT value FROM audit_meta WHERE key='chain_v1'").get() as any;
+  const legacy = marker ? [] : db.query("SELECT * FROM audit_log WHERE entry_hash = '' ORDER BY id ASC").all() as Array<any>;
+  if (!marker) { const tx = db.transaction(() => {
+    let prev = (db.query("SELECT entry_hash FROM audit_log WHERE entry_hash != '' ORDER BY id DESC LIMIT 1").get() as any)?.entry_hash ?? "";
+    // Backfill only a legacy prefix in id order; rows after a hashed row keep chain order by id.
+    const all = db.query("SELECT * FROM audit_log ORDER BY id ASC").all() as Array<any>;
+    prev = "";
+    for (const row of all) {
+      if (!row.entry_hash) {
+        const hash = auditHash(prev, row);
+        db.query("UPDATE audit_log SET prev_hash = ?, entry_hash = ? WHERE id = ?").run(prev, hash, row.id);
+        prev = hash;
+      } else prev = row.entry_hash;
+    }
+    db.query("INSERT OR IGNORE INTO audit_meta (key,value) VALUES ('chain_v1','1')").run();
+  }); tx.immediate(); }
   return db;
+}
+
+function auditHash(prev: string, row: {timestamp:number;session_id:string;room:string;agent_id:string;event:string;capability:string;resource:string;decision:string;reason:string}): string {
+  const parts=[prev,String(row.timestamp),row.session_id,row.room,row.agent_id,row.event,row.capability,row.resource,row.decision,row.reason]; return createHash("sha256").update(parts.map((x)=>`${x.length}:${x}`).join("|")).digest("hex");
 }
 
 /** Record an audit event. Defaults to a "denied" decision (deny-by-default). */
 export function auditLog(env: Environment, session: AgentSession, input: AuditLogInput): void {
-  auditDb(env)
-    .query(
-      `INSERT INTO audit_log
-         (timestamp, session_id, room, agent_id, event, capability, resource, decision, reason)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-    )
-    .run(
-      Date.now() / 1000,
-      session.sessionId,
-      session.room,
-      session.agentId,
-      input.event,
-      input.capability ?? "",
-      input.resource ?? "",
-      input.decision ?? "denied",
-      input.reason ?? "",
-    );
+  const db = auditDb(env);
+  const run = db.transaction(() => {
+    const row = {
+      timestamp: Date.now() / 1000,
+      session_id: session.sessionId,
+      room: session.room,
+      agent_id: session.agentId,
+      event: input.event,
+      capability: input.capability ?? "",
+      resource: input.resource ?? "",
+      decision: input.decision ?? "denied",
+      reason: input.reason ?? "",
+    };
+    const prev = (db.query("SELECT entry_hash FROM audit_log ORDER BY id DESC LIMIT 1").get() as any)?.entry_hash ?? "";
+    const hash = auditHash(prev, row);
+    db.query(`INSERT INTO audit_log (timestamp, session_id, room, agent_id, event, capability, resource, decision, reason, prev_hash, entry_hash)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`)
+      .run(row.timestamp,row.session_id,row.room,row.agent_id,row.event,row.capability,row.resource,row.decision,row.reason,prev,hash);
+  });
+  run.immediate();
+}
+
+export function auditVerify(env: Environment): { ok: boolean; checked: number; badId?: number } {
+  const rows = auditDb(env).query("SELECT * FROM audit_log ORDER BY id ASC").all() as Array<any>;
+  let prev = "";
+  for (const row of rows) {
+    if (row.prev_hash !== prev || row.entry_hash !== auditHash(prev, row)) return { ok: false, checked: rows.length, badId: row.id };
+    prev = row.entry_hash;
+  }
+  return { ok: true, checked: rows.length };
 }
 
 /** Read recent audit entries, optionally filtered by room. */
@@ -527,6 +588,8 @@ interface AuditRow {
   resource: string;
   decision: string;
   reason: string;
+  prev_hash?: string;
+  entry_hash?: string;
 }
 
 function rowToAudit(r: AuditRow): AuditEntry {
@@ -541,6 +604,8 @@ function rowToAudit(r: AuditRow): AuditEntry {
     resource: r.resource,
     decision: r.decision as Decision,
     reason: r.reason,
+    prevHash: r.prev_hash ?? "",
+    entryHash: r.entry_hash ?? "",
   };
 }
 

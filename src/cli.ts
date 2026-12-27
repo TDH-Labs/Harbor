@@ -15,7 +15,7 @@
  * always resolved from `--config`, `--root`, or `os.homedir()` defaults.
  */
 import { type ArgsDef, type CommandDef, defineCommand, runMain } from "citty";
-import { existsSync, mkdirSync, readFileSync, writeFileSync, writeSync } from "node:fs";
+import { cpSync, existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync, writeSync } from "node:fs";
 import { homedir } from "node:os";
 import { basename, join } from "node:path";
 
@@ -42,6 +42,11 @@ import { visiblePath } from "./printable.ts";
 import { ProposalError, approveProposal, listProposals, showProposal } from "./proposals.ts";
 import type { Sensitivity } from "./sensitivity.ts";
 import { ControlPlane, TenantError, tokenHandle } from "./tenants.ts";
+import { buildContractIndex, checkContractLinks, contractSummary, readContract, walkTest } from "./contracts.ts";
+import { validatePack } from "./packs.ts";
+import { createBackup, restoreBackup, verifyBackup } from "./backup.ts";
+import { inputHash } from "./enforcement.ts";
+import { loadAdapterConfig } from "./adapter-config.ts";
 import { SERVICE_TARGETS, SERVICE_UNITS, ServiceError, renderService, splitCommand, type ServiceTarget, type ServiceUnit } from "./service.ts";
 import { runForeground, startDaemon, stopDaemon, watcherStatus, PidFile } from "./watch.ts";
 import { spawn } from "./spawn.ts";
@@ -2364,6 +2369,8 @@ const serveCmd = defineCommand({
       type: "string",
       description: "Requests per minute per token (env HARBOR_RATE_LIMIT; default 120)",
     },
+    "adapters-config": { type: "string", description: "Operator adapter config JSON (env HARBOR_ADAPTERS_CONFIG); secret names only" },
+    "pack-roots": { type: "string", description: "Comma-separated governed pack roots (default <data-dir>/packs)" },
   },
   async run({ args }) {
     const dataDir = serverDataDir(args);
@@ -2377,7 +2384,10 @@ const serveCmd = defineCommand({
     const { startServer } = await import("./http-server.ts");
     let server: ReturnType<typeof startServer>;
     try {
-      server = startServer({ dataDir, host, port, allowedOrigins, rateLimitPerMinute: rate });
+      const adaptersPath = args["adapters-config"] || process.env.HARBOR_ADAPTERS_CONFIG;
+      const adapters = adaptersPath ? loadAdapterConfig(adaptersPath) : {};
+      const packRoots = parseCommaList(args["pack-roots"] || process.env.HARBOR_PACK_ROOTS);
+      server = startServer({ dataDir, host, port, allowedOrigins, rateLimitPerMinute: rate, ...adapters, ...(packRoots.length ? { packRoots } : {}) });
     } catch (err) {
       console.error(`serve: ${err instanceof Error ? err.message : String(err)}`);
       process.exitCode = 1;
@@ -3095,6 +3105,232 @@ const serviceCmd = defineCommand({
   },
 });
 
+const contractCmd = defineCommand({
+  meta: { name: "contract", description: "Validate ICM CONTEXT.md contracts, walk tests, indexes and links" },
+  subCommands: {
+    check: defineCommand({
+      meta: { name: "check", description: "Validate one CONTEXT.md contract (directory or file)" },
+      args: {
+        path: { type: "positional", required: true, description: "Skill/pack directory or CONTEXT.md file" },
+        commercial: { type: "boolean", description: "Require commercial provenance/license" },
+        json: { type: "boolean", description: "Emit JSON" },
+      },
+      run({ args }) {
+        const parsed = readContract(args.path, { commercial: Boolean(args.commercial) });
+        if (args.json) {
+          printJson({ ok: !!parsed.contract, issues: parsed.issues, summary: parsed.contract ? contractSummary(parsed.contract) : null });
+        } else if (parsed.contract) {
+          console.log(`✓ contract ${parsed.contract.id}@${parsed.contract.version} (${parsed.contract.scope})`);
+        } else {
+          for (const i of parsed.issues) console.error(`! ${i.field}: ${i.message}`);
+        }
+        if (!parsed.contract) process.exitCode = 1;
+      },
+    }),
+    walk: defineCommand({
+      meta: { name: "walk", description: "Cold-agent walk test: entry file + CONTEXT.md contract" },
+      args: {
+        entry: { type: "positional", required: true, description: "Entry Markdown file" },
+        contract: { type: "positional", required: true, description: "CONTEXT.md file" },
+        commercial: { type: "boolean", description: "Require commercial provenance/license" },
+        json: { type: "boolean", description: "Emit JSON" },
+      },
+      run({ args }) {
+        const result = walkTest(readFileSync(args.entry, "utf8"), readFileSync(args.contract, "utf8"), {
+          commercial: Boolean(args.commercial),
+        });
+        if (args.json) printJson(result);
+        else {
+          for (const q of result.questions) console.log(`${q.pass ? "✓" : "✗"} ${q.question} — ${q.evidence}`);
+          console.log(result.pass ? "walk test: PASS" : "walk test: FAIL");
+        }
+        if (!result.pass) process.exitCode = 1;
+      },
+    }),
+    index: defineCommand({
+      meta: { name: "index", description: "Generate contract index Markdown and check local links under a root" },
+      args: {
+        root: { type: "positional", required: true, description: "Root containing CONTEXT.md contracts" },
+        commercial: { type: "boolean", description: "Require commercial provenance/license" },
+        json: { type: "boolean", description: "Emit JSON" },
+      },
+      run({ args }) {
+        const index = buildContractIndex(args.root, { commercial: Boolean(args.commercial) });
+        const broken = checkContractLinks(args.root);
+        if (args.json) printJson({ entries: index.entries, issues: index.issues, brokenLinks: broken });
+        else {
+          console.log(index.markdown);
+          for (const b of broken) console.error(`! broken link ${b.link} in ${b.file}`);
+        }
+        if (index.issues.length || broken.length) process.exitCode = 1;
+      },
+    }),
+  },
+});
+
+const packCmd = defineCommand({
+  meta: { name: "pack", description: "Governed workflow packs: validate, grant, pin, rollback, revoke" },
+  subCommands: {
+    validate: defineCommand({
+      meta: { name: "validate", description: "Validate pack.json provenance and every skill contract" },
+      args: {
+        dir: { type: "positional", required: true, description: "Pack directory" },
+        commercial: { type: "boolean", description: "Require commercial provenance/license" },
+        json: { type: "boolean", description: "Emit JSON" },
+      },
+      run({ args }) {
+        const result = validatePack(args.dir, { commercial: args.commercial !== false });
+        if (args.json) printJson({ ok: !!result.manifest, manifest: result.manifest, contracts: result.contracts.map(contractSummary), issues: result.issues });
+        else if (result.manifest) console.log(`✓ pack ${result.manifest.id}@${result.manifest.version} (${result.contracts.length} contract(s))`);
+        else for (const i of result.issues) console.error(`! ${i.field}: ${i.message}`);
+        if (!result.manifest) process.exitCode = 1;
+      },
+    }),
+    install: defineCommand({
+      meta: { name: "install", description: "Install a validated commercial pack into <data-dir>/packs/<id>/<version>" },
+      args: {
+        dir: { type: "positional", required: true, description: "Pack directory" },
+        "data-dir": { type: "string", description: "Harbor Server data dir" },
+        force: { type: "boolean", description: "Replace an existing installed version" },
+      },
+      run({ args }) {
+        const result = validatePack(args.dir, { commercial: true });
+        if (!result.manifest) {
+          for (const i of result.issues) console.error(`! ${i.field}: ${i.message}`);
+          process.exitCode = 1; return;
+        }
+        const cp = new ControlPlane(serverDataDir(args));
+        const dest = join(cp.packsDir, result.manifest.id, result.manifest.version);
+        if (existsSync(dest) && !args.force) { console.error(`pack install: already installed at ${dest} (use --force to replace)`); process.exitCode = 1; return; }
+        const srcResolved = join(args.dir);
+        if (srcResolved === dest || dest.startsWith(srcResolved + "/") || srcResolved.startsWith(dest + "/")) { console.error("pack install: source and destination overlap"); process.exitCode = 1; return; }
+        mkdirSync(join(cp.packsDir, result.manifest.id), { recursive: true });
+        const staging = `${dest}.staging-${process.pid}-${Date.now()}`;
+        rmSync(staging, { recursive: true, force: true });
+        cpSync(args.dir, staging, { recursive: true });
+        const staged = validatePack(staging, { commercial: true });
+        if (!staged.manifest) { rmSync(staging, { recursive: true, force: true }); console.error("pack install: staged pack failed validation"); process.exitCode = 1; return; }
+        if (args.force && existsSync(dest)) rmSync(dest, { recursive: true, force: true });
+        renameSync(staging, dest);
+        console.log(`✓ installed ${result.manifest.id}@${result.manifest.version} to ${dest}`);
+      },
+    }),
+    grant: defineCommand({
+      meta: { name: "grant", description: "Entitle a tenant to a pack version pin (default deny otherwise)" },
+      args: {
+        tenant: { type: "string", required: true, description: "Tenant id" },
+        pack: { type: "string", required: true, description: "Pack id" },
+        version: { type: "string", required: true, description: "Pinned pack version" },
+        room: { type: "string", description: "Restrict entitlement to one room (default all tenant rooms)" },
+        "data-dir": { type: "string", description: "Harbor Server data dir" },
+      },
+      run({ args }) {
+        const e = tenantAction("pack grant", () => new ControlPlane(serverDataDir(args)).grantPack(args.tenant, args.pack, args.version, args.room ? { room: args.room } : {}));
+        if (e) console.log(`✓ tenant '${e.tenantId}' entitled to ${e.packId}@${e.version}${e.room ? ` in room ${e.room}` : ""}`);
+      },
+    }),
+    list: defineCommand({
+      meta: { name: "list", description: "List a tenant's pack entitlements and version pins" },
+      args: {
+        tenant: { type: "string", required: true, description: "Tenant id" },
+        "data-dir": { type: "string", description: "Harbor Server data dir" },
+        json: { type: "boolean", description: "Emit JSON" },
+      },
+      run({ args }) {
+        const rows = tenantAction("pack list", () => new ControlPlane(serverDataDir(args)).listPackEntitlements(args.tenant));
+        if (!rows) return;
+        if (args.json) return printJson(rows);
+        if (!rows.length) return console.log("(no pack entitlements — default deny)");
+        for (const r of rows) console.log(`  ${r.packId}@${r.version}${r.previousVersion ? ` (previous ${r.previousVersion})` : ""}`);
+      },
+    }),
+    rollback: defineCommand({
+      meta: { name: "rollback", description: "Roll a tenant's pack pin back to its previous version" },
+      args: {
+        tenant: { type: "string", required: true, description: "Tenant id" },
+        pack: { type: "string", required: true, description: "Pack id" },
+        "data-dir": { type: "string", description: "Harbor Server data dir" },
+      },
+      run({ args }) {
+        const e = tenantAction("pack rollback", () => new ControlPlane(serverDataDir(args)).rollbackPack(args.tenant, args.pack));
+        if (e === null) {
+          console.error("pack rollback: no previous version pin");
+          process.exitCode = 1;
+        } else if (e) console.log(`✓ tenant '${e.tenantId}' rolled back to ${e.packId}@${e.version}`);
+      },
+    }),
+    revoke: defineCommand({
+      meta: { name: "revoke", description: "Remove a tenant's pack entitlement" },
+      args: {
+        tenant: { type: "string", required: true, description: "Tenant id" },
+        pack: { type: "string", required: true, description: "Pack id" },
+        "data-dir": { type: "string", description: "Harbor Server data dir" },
+      },
+      run({ args }) {
+        const ok = tenantAction("pack revoke", () => new ControlPlane(serverDataDir(args)).revokePack(args.tenant, args.pack));
+        if (ok) console.log(`✓ tenant '${args.tenant}' pack '${args.pack}' revoked`);
+      },
+    }),
+  },
+});
+
+const governedApprovalCmd = defineCommand({
+  meta: { name: "governed-approval", description: "Single-use approvals for governed gateway/executor calls" },
+  subCommands: {
+    create: defineCommand({
+      meta: { name: "create", description: "Create an approval bound to tenant/principal/pack/contract/tool/input hash" },
+      args: {
+        tenant: { type: "string", required: true }, principal: { type: "string", required: true },
+        approver: { type: "string", required: true }, pack: { type: "string", required: true },
+        contract: { type: "string", required: true }, version: { type: "string", required: true },
+        tool: { type: "string", required: true }, "input-json": { type: "string", description: "Exact JSON input (default {})" },
+        level: { type: "string", description: "human|reviewer|owner (default human)" }, room: { type: "string" },
+        "ttl-seconds": { type: "string" }, "data-dir": { type: "string" },
+      },
+      run({ args }) {
+        let input: unknown = {};
+        try { input = JSON.parse(args["input-json"] || "{}"); } catch { console.error("governed-approval create: --input-json must be JSON"); process.exitCode = 1; return; }
+        const approval = tenantAction("governed-approval create", () => new ControlPlane(serverDataDir(args)).createGovernedApproval({
+          tenantId: args.tenant, principal: args.principal, approver: args.approver, packId: args.pack,
+          contractId: args.contract, contractVersion: args.version, tool: args.tool, inputHash: inputHash(input),
+          ...(args["ttl-seconds"] ? { ttlSeconds: Number(args["ttl-seconds"]) } : {}),
+          ...(args.level ? { level: args.level } : {}), ...(args.room ? { room: args.room } : {}),
+        }));
+        if (approval) console.log(approval.id);
+      },
+    }),
+  },
+});
+
+const backupCmd = defineCommand({
+  meta: { name: "backup", description: "Harbor Server backup, verify and restore" },
+  subCommands: {
+    create: defineCommand({
+      meta: { name: "create", description: "Back up control.db, tenants/ and packs/ with sha256 manifest" },
+      args: { out: { type: "positional", required: true }, "data-dir": { type: "string" } },
+      run({ args }) { const m = createBackup(serverDataDir(args), args.out); console.log(`✓ backup ${m.files.length} file(s) to ${args.out}`); },
+    }),
+    verify: defineCommand({
+      meta: { name: "verify", description: "Verify backup manifest hashes" },
+      args: { dir: { type: "positional", required: true } },
+      run({ args }) { const r = verifyBackup(args.dir); console.log(r.ok ? `✓ backup verified (${r.manifest.files.length} files)` : `backup invalid: ${r.issues.join("; ")}`); if (!r.ok) process.exitCode = 1; },
+    }),
+    restore: defineCommand({
+      meta: { name: "restore", description: "Restore a verified backup into the server data dir" },
+      args: { dir: { type: "positional", required: true }, "data-dir": { type: "string" }, force: { type: "boolean" } },
+      run({ args }) { const m = restoreBackup(args.dir, serverDataDir(args), { force: Boolean(args.force) }); console.log(`✓ restored ${m.files.length} file(s)`); },
+    }),
+    "verify-audit": defineCommand({
+      meta: { name: "verify-audit", description: "Verify a tenant control-audit hash chain" },
+      args: { tenant: { type: "string", required: true }, "data-dir": { type: "string" } },
+      run({ args }) {
+        const r = tenantAction("backup verify-audit", () => new ControlPlane(serverDataDir(args)).verifyControlAuditChain(args.tenant));
+        if (r) { console.log(r.ok ? `✓ control audit chain verified (${r.checked} events)` : `control audit chain broken at id ${r.badId}`); if (!r.ok) process.exitCode = 1; }
+      },
+    }),
+  },
+});
+
 // ── Root command ──────────────────────────────────────────────────────────────
 
 const agyIndexCmd = defineCommand({
@@ -3186,6 +3422,10 @@ export const main: CommandDef = defineCommand({
     label: labelCmd,
     proposal: proposalCmd,
     service: serviceCmd,
+    contract: contractCmd,
+    pack: packCmd,
+    "governed-approval": governedApprovalCmd,
+    backup: backupCmd,
     "agy-index": agyIndexCmd,
   },
 });

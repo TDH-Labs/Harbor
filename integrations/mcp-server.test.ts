@@ -118,6 +118,7 @@ describe("MCP protocol", () => {
       "agy_session_toc",
       "audit_recent",
       "budget_status",
+      "contract_summary",
       "deactivate_skill",
       "list_rooms",
       "list_skills",
@@ -126,7 +127,7 @@ describe("MCP protocol", () => {
       "search_skills",
     ]);
     for (const t of result.tools) expect(t.inputSchema).toHaveProperty("type", "object");
-    expect(result.tools.length).toBe(TOOL_DEFINITIONS.length);
+    expect(result.tools.length).toBe(TOOL_DEFINITIONS.length - 2); // gateway/execute hidden without gateway+capability
   });
 
   test("unknown method → JSON-RPC method-not-found error (server does not crash)", async () => {

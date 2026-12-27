@@ -137,7 +137,8 @@ async function searchSkillsImpl(
     };
   }
   const room = roomOverride ?? session.room;
-  const results = searchSkills(env, query, room, limit, (sk) => session.sensitivityAllowed(env, sk.name, room));
+  const visible = new Set(session.filterVisible(env, listSkills(env, room), room).map((s) => s.name));
+  const results = searchSkills(env, query, room, limit, (sk) => visible.has(sk.name));
   if (results.length === 0) {
     return {
       content: [{ type: "text", text: `No skills matched query "${query}" in room "${room}".` }],
